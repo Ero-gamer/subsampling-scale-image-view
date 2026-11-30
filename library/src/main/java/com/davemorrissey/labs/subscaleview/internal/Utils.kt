@@ -4,12 +4,12 @@ import android.content.Context
 import android.graphics.PointF
 import android.net.Uri
 import android.provider.MediaStore
-import android.util.Log
 import android.view.animation.DecelerateInterpolator
 import androidx.annotation.CheckResult
 import androidx.annotation.WorkerThread
 import androidx.exifinterface.media.ExifInterface
 import com.davemorrissey.labs.subscaleview.ImageSource
+import com.davemorrissey.labs.subscaleview.SsivLog
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView.Companion.VALID_ORIENTATIONS
 import java.util.zip.ZipFile
@@ -58,7 +58,7 @@ internal fun getExifOrientation(context: Context, sourceUri: Uri): Int = runCatc
 					if (orientation in VALID_ORIENTATIONS && orientation != SubsamplingScaleImageView.ORIENTATION_USE_EXIF) {
 						exifOrientation = orientation
 					} else {
-						Log.w(SubsamplingScaleImageView.TAG, "Unsupported orientation: $orientation")
+						SsivLog.w(SubsamplingScaleImageView.TAG, "Unsupported orientation: $orientation")
 					}
 				}
 			}
@@ -88,7 +88,7 @@ internal fun getExifOrientation(context: Context, sourceUri: Uri): Int = runCatc
 	}
 	exifOrientation
 }.onFailure { e ->
-	Log.w(SubsamplingScaleImageView.TAG, "Could not get EXIF orientation of image: $e")
+	SsivLog.w(SubsamplingScaleImageView.TAG, "Could not get EXIF orientation of image: $e")
 }.getOrDefault(SubsamplingScaleImageView.ORIENTATION_0)
 
 private fun String?.isJpegName(): Boolean = this != null &&
@@ -104,7 +104,7 @@ private fun ExifInterface.getSsivOrientation(fallback: Int) = when (
 	ExifInterface.ORIENTATION_ROTATE_180 -> SubsamplingScaleImageView.ORIENTATION_180
 	ExifInterface.ORIENTATION_ROTATE_270 -> SubsamplingScaleImageView.ORIENTATION_270
 	else -> {
-		Log.w(SubsamplingScaleImageView.TAG, "Unsupported EXIF orientation: $exifAttr")
+		SsivLog.w(SubsamplingScaleImageView.TAG, "Unsupported EXIF orientation: $exifAttr")
 		fallback
 	}
 }

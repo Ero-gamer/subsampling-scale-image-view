@@ -18,7 +18,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.util.AttributeSet
-import android.util.Log
 import android.view.GestureDetector
 import android.view.GestureDetector.SimpleOnGestureListener
 import android.view.InputDevice
@@ -1066,7 +1065,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 				true
 			}
 		} catch (e: Throwable) {
-			Log.w(TAG, "Scaler failed, falling back to the default (magnified=$magnified): $e")
+			SsivLog.w(TAG, "Scaler failed, falling back to the default (magnified=$magnified): $e")
 			if (magnified) {
 				isScalerFailed = true
 				bitmapScaler = null
@@ -1261,7 +1260,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 			try {
 				anim?.listener?.onInterruptedByUser()
 			} catch (e: Exception) {
-				Log.w(TAG, "Error thrown by animation listener", e)
+				SsivLog.w(TAG, "Error thrown by animation listener", e)
 			}
 			null
 		}
@@ -1840,7 +1839,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 			} catch (e: CancellationException) {
 				throw e
 			} catch (error: Throwable) {
-				Log.e(TAG, "Failed to load bitmap", error)
+				SsivLog.e(TAG, "Failed to load bitmap", error)
 				if (preview) {
 					onImageEventListeners.onPreviewLoadError(error)
 				} else {
@@ -1984,6 +1983,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 					tile.failCount++
 					tile.failedAt = SystemClock.uptimeMillis()
 				}
+				SsivLog.w(TAG, "tile load failed: ${tile.sRect}", error)
 				onImageEventListeners.onTileLoadError(error)
 			}
 		}
@@ -2101,6 +2101,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 			// would until the next touch or redraw: the page stayed as blurry as its base layer.
 			refreshRequiredTiles(load = true)
 			isReadySent = true
+			SsivLog.d(TAG) { "ready ${sWidth}x$sHeight scale=$scale" }
 			onReady()
 			onImageEventListeners.onReady()
 		}
@@ -2112,6 +2113,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		if (!imageLoadedSent && imageLoaded) {
 			preDraw()
 			imageLoadedSent = true
+			SsivLog.d(TAG) { "image loaded ${sWidth}x$sHeight" }
 			onImageLoaded()
 			onImageEventListeners.onImageLoaded()
 		}
@@ -2360,7 +2362,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 			try {
 				animation.listener?.onComplete()
 			} catch (e: Exception) {
-				Log.w(TAG, "Error thrown by animation listener", e)
+				SsivLog.w(TAG, "Error thrown by animation listener", e)
 			}
 			anim = null
 		}

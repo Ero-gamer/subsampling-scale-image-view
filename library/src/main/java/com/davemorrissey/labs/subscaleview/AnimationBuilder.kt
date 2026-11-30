@@ -3,7 +3,6 @@ package com.davemorrissey.labs.subscaleview
 import android.graphics.PointF
 import android.os.SystemClock
 import android.provider.Settings
-import android.util.Log
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.Interpolator
@@ -127,7 +126,7 @@ public class AnimationBuilder internal constructor(
 		try {
 			view.anim?.listener?.onInterruptedByNewAnim()
 		} catch (e: Exception) {
-			Log.w(SubsamplingScaleImageView.TAG, "Error thrown by animation listener", e)
+			SsivLog.w(SubsamplingScaleImageView.TAG, "Error thrown by animation listener", e)
 		}
 		val vxCenter = view.paddingLeft + (view.width - view.paddingRight - view.paddingLeft) / 2f
 		val vyCenter = view.paddingTop + (view.height - view.paddingBottom - view.paddingTop) / 2f
