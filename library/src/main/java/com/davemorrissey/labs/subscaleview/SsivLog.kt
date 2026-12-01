@@ -32,7 +32,7 @@ public object SsivLog {
 	}
 
 	public fun d(tag: String, message: String, throwable: Throwable? = null) {
-		Log.d(tag, message)
+		if (throwable == null) Log.d(tag, message) else Log.d(tag, message, throwable)
 		emit(Log.DEBUG, tag, message, throwable)
 	}
 
@@ -52,7 +52,7 @@ public object SsivLog {
 		if (priority < minPriority) return
 		try {
 			s.log(priority, tag, message, throwable)
-		} catch (_: Throwable) {
+		} catch (_: Exception) {
 			// a broken sink must never break image decoding
 		}
 	}
