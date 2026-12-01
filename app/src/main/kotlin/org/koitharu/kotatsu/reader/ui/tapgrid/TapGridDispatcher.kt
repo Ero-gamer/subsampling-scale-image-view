@@ -1,0 +1,132 @@
+package org.koitharu.kotatsu.reader.ui.tapgrid
+
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import org.koitharu.kotatsu.reader.domain.TapGridArea
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+class TapGridDispatcher(
+    private val rootView: View,
+    private val listener: OnGridTouchListener,
+) : GestureDetector.SimpleOnGestureListener() {
+
+    private val detector = GestureDetector(rootView.context, this)
+    private val bounceGuard = TouchBounceGuard()
+    private val touchSlop = ViewConfiguration.get(rootView.context).scaledTouchSlop
+    private var isDispatching = false
+    private var downX = 0f
+    private var downY = 0f
+    private var isDrag = false
+
+    init {
+        detector.setIsLongpressEnabled(true)
+        detector.setOnDoubleTapListener(this)
+    }
+
+    fun dispatchTouchEvent(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = event.rawX
+                downY = event.rawY
+                isDrag = false
+                // A touch right after a drag was released is digitizer bounce: no tap, no long press.
+                isDispatching = !bounceGuard.isBounce(event.eventTime) &&
+                    listener.onProcessTouch(event.rawX.toInt(), event.rawY.toInt())
+            }
+
+            MotionEvent.ACTION_MOVE -> if (!isDrag && event.pointerCount == 1) {
+                isDrag = abs(event.rawX - downX) > touchSlop || abs(event.rawY - downY) > touchSlop
+            }
+
+            MotionEvent.ACTION_UP -> if (isDrag) {
+                bounceGuard.onDragEnd(event.eventTime)
+                isDrag = false
+            }
+
+            MotionEvent.ACTION_CANCEL -> isDrag = false
+        }
+        detector.onTouchEvent(event)
+    }
+
+    override fun onSingleTapConfirmed(event: MotionEvent): Boolean {
+        if (!isDispatching) {
+            return true
+        }
+        val area = getArea(event.rawX, event.rawY) ?: return false
+        return listener.onGridTouch(area)
+    }
+
+    override fun onDoubleTapEvent(e: MotionEvent): Boolean {
+        isDispatching = false // ignore long press after double tap
+        return super.onDoubleTapEvent(e)
+    }
+
+    override fun onLongPress(event: MotionEvent) {
+        if (isDispatching) {
+            val area = getArea(event.rawX, event.rawY) ?: return
+            listener.onGridLongTouch(area)
+        }
+    }
+
+    private fun getArea(rawX: Float, rawY: Float): TapGridArea? {
+        val width = rootView.width
+        val height = rootView.height
+        if (height <= 0 || width <= 0) {
+            return null
+        }
+        // raw coordinates are screen-based; in split-screen or a freeform window the reader isn't at 0,0
+        val location = IntArray(2)
+        rootView.getLocationOnScreen(location)
+        val x = rawX - location[0]
+        val y = rawY - location[1]
+        val xIndex = (x * 2f / width).roundToInt()
+        val yIndex = (y * 2f / height).roundToInt()
+        val area = when (xIndex) {
+            0 -> when (yIndex) { // LEFT
+                0 -> TapGridArea.TOP_LEFT
+
+                1 -> TapGridArea.CENTER_LEFT
+
+                2 -> TapGridArea.BOTTOM_LEFT
+
+                else -> null
+            }
+
+            1 -> when (yIndex) { // CENTER
+                0 -> TapGridArea.TOP_CENTER
+
+                1 -> TapGridArea.CENTER
+
+                2 -> TapGridArea.BOTTOM_CENTER
+
+                else -> null
+            }
+
+            2 -> when (yIndex) { // RIGHT
+                0 -> TapGridArea.TOP_RIGHT
+
+                1 -> TapGridArea.CENTER_RIGHT
+
+                2 -> TapGridArea.BOTTOM_RIGHT
+
+                else -> null
+            }
+
+            else -> null
+        }
+        assert(area != null) { "Invalid area ($xIndex, $yIndex)" }
+        return area
+    }
+
+    interface OnGridTouchListener {
+
+        fun onGridTouch(area: TapGridArea): Boolean
+
+        fun onGridLongTouch(area: TapGridArea)
+
+        fun onProcessTouch(rawX: Int, rawY: Int): Boolean
+    }
+}

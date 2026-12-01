@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.preference.PreferenceScreen
+	xmlns:android="http://schemas.android.com/apk/res/android"
+	xmlns:app="http://schemas.android.com/apk/res-auto">
+
+	<PreferenceScreen
+		android:fragment="org.koitharu.kotatsu.settings.RuntimeStatsFragment"
+		android:key="runtime_stats"
+		android:title="@string/runtime_stats" />
+
+	<PreferenceScreen
+		android:fragment="org.koitharu.kotatsu.settings.LoggerSettingsFragment"
+		android:key="logger"
+		android:summary="@string/logger_summary"
+		android:title="@string/logger" />
+
+	<org.koitharu.kotatsu.settings.utils.SplitSwitchPreference
+		android:key="leak_canary"
+		android:persistent="false"
+		android:title="LeakCanary" />
+
+	<Preference
+		android:key="work_inspector"
+		android:persistent="false"
+		android:title="@string/wi_lib_name" />
+
+	<Preference
+		android:key="test_parser"
+		android:persistent="false"
+		android:title="@string/test_parser"
+		app:allowDividerAbove="true" />
+
+
+</androidx.preference.PreferenceScreen>

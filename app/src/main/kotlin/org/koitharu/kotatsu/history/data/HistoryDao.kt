@@ -1,0 +1,282 @@
+package org.koitharu.kotatsu.history.data
+
+import android.database.DatabaseUtils.sqlEscapeString
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.RawQuery
+import androidx.room.Transaction
+import androidx.sqlite.db.SupportSQLiteQuery
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
+import org.koitharu.kotatsu.core.db.MangaQueryBuilder
+import org.koitharu.kotatsu.core.db.TABLE_HISTORY
+import org.koitharu.kotatsu.core.db.entity.MangaEntity
+import org.koitharu.kotatsu.core.db.entity.MangaTagsEntity
+import org.koitharu.kotatsu.core.db.entity.MangaWithTags
+import org.koitharu.kotatsu.core.db.entity.TagEntity
+import org.koitharu.kotatsu.core.db.sourceCondition
+import org.koitharu.kotatsu.favourites.data.FavouriteCategoryEntity
+import org.koitharu.kotatsu.favourites.data.FavouriteEntity
+import org.koitharu.kotatsu.list.domain.ListFilterOption
+import org.koitharu.kotatsu.list.domain.ListSortOrder
+import org.koitharu.kotatsu.list.domain.ReadingProgress.Companion.PROGRESS_COMPLETED
+import org.koitharu.kotatsu.search.domain.ScreenFilterLog
+
+@Dao
+abstract class HistoryDao : MangaQueryBuilder.ConditionCallback {
+    @Transaction
+    @Query("SELECT * FROM history WHERE deleted_at = 0 ORDER BY updated_at DESC LIMIT :limit OFFSET :offset")
+    abstract suspend fun findAll(
+        offset: Int,
+        limit: Int,
+    ): List<HistoryWithManga>
+
+    /** Changes whenever anything is read, added or removed. */
+    @Query("SELECT count(*) || ':' || ifnull(max(updated_at), 0) FROM history WHERE deleted_at = 0")
+    abstract suspend fun getLibraryVersion(): String
+
+    /** Most recent first. See [LibraryRow]. */
+    @Query(
+        """SELECT m.manga_id AS id, m.title AS title, m.alt_title AS altTitles, m.source AS source, m.url AS url,
+        h.percent AS percent, h.updated_at AS updatedAt, h.chapters AS chapters,
+        (SELECT group_concat(t.title, '|') FROM manga_tags mt JOIN tags t ON t.tag_id = mt.tag_id WHERE mt.manga_id = m.manga_id) AS tags
+        FROM history h JOIN manga m ON m.manga_id = h.manga_id WHERE h.deleted_at = 0 ORDER BY h.updated_at DESC""",
+    )
+    abstract suspend fun findLibraryRows(): List<LibraryRow>
+
+    /**
+     * Free-text match over everything that identifies an entry on the History screen: its title, the
+     * source it came from, and the favourites list it belongs to. Lets one search box narrow the screen
+     * whether the user types a title, a source or a list name.
+     */
+    @Transaction
+    @Query(
+        "SELECT manga.* FROM history LEFT JOIN manga ON manga.manga_id = history.manga_id " +
+            "WHERE history.deleted_at = 0 AND (" +
+            "manga.title LIKE :query OR manga.alt_title LIKE :query OR manga.source LIKE :query " +
+            "OR EXISTS(SELECT 1 FROM favourites f LEFT JOIN favourite_categories c ON c.category_id = f.category_id " +
+            "WHERE f.manga_id = history.manga_id AND f.deleted_at = 0 AND c.title LIKE :query)" +
+            ") GROUP BY history.manga_id ORDER BY history.updated_at DESC LIMIT :limit",
+    )
+    abstract suspend fun filter(
+        query: String,
+        limit: Int,
+    ): List<MangaWithTags>
+
+    @Transaction
+    @Query(
+        "SELECT manga.* FROM history LEFT JOIN manga ON manga.manga_id = history.manga_id WHERE history.deleted_at = 0 AND (manga.title LIKE :query OR manga.alt_title LIKE :query) LIMIT :limit",
+    )
+    abstract suspend fun searchByTitle(
+        query: String,
+        limit: Int,
+    ): List<MangaWithTags>
+
+    @Transaction
+    @Query(
+        "SELECT manga.* FROM history LEFT JOIN manga ON manga.manga_id = history.manga_id WHERE history.deleted_at = 0 AND (manga.author LIKE :query) LIMIT :limit",
+    )
+    abstract suspend fun searchByAuthor(
+        query: String,
+        limit: Int,
+    ): List<MangaWithTags>
+
+    @Transaction
+    @Query(
+        "SELECT manga.* FROM history LEFT JOIN manga ON manga.manga_id = history.manga_id WHERE history.deleted_at = 0 AND EXISTS(SELECT 1 FROM tags LEFT JOIN manga_tags ON manga_tags.tag_id = tags.tag_id WHERE manga_tags.manga_id = manga.manga_id AND tags.title LIKE :query) LIMIT :limit",
+    )
+    abstract suspend fun searchByTag(
+        query: String,
+        limit: Int,
+    ): List<MangaWithTags>
+
+    @Transaction
+    @Query("SELECT * FROM history WHERE deleted_at = 0 ORDER BY updated_at DESC")
+    abstract fun observeAll(): Flow<List<HistoryWithManga>>
+
+    @Transaction
+    @Query("SELECT * FROM history WHERE deleted_at = 0 ORDER BY updated_at DESC LIMIT :limit")
+    abstract fun observeAll(limit: Int): Flow<List<HistoryWithManga>>
+
+    fun observeAll(
+        order: ListSortOrder,
+        filterOptions: Set<ListFilterOption>,
+        limit: Int,
+        searchQuery: String = "",
+    ): Flow<List<HistoryWithManga>> = observeAllImpl(
+        MangaQueryBuilder(TABLE_HISTORY, this)
+            .join("LEFT JOIN manga ON history.manga_id = manga.manga_id")
+            .where("history.deleted_at = 0")
+            .let { if (searchQuery.isEmpty()) it else it.where(searchCondition(searchQuery)) }
+            .filters(filterOptions)
+            .orderBy(
+                orderBy =
+                when (order) {
+                    ListSortOrder.LAST_READ -> "history.updated_at DESC"
+                    ListSortOrder.LONG_AGO_READ -> "history.updated_at ASC"
+                    ListSortOrder.NEWEST -> "history.created_at DESC"
+                    ListSortOrder.OLDEST -> "history.created_at ASC"
+                    ListSortOrder.PROGRESS -> "history.percent DESC"
+                    ListSortOrder.UNREAD -> "history.percent ASC"
+                    ListSortOrder.ALPHABETIC -> "manga.title"
+                    ListSortOrder.ALPHABETIC_REVERSE -> "manga.title DESC"
+                    ListSortOrder.NEW_CHAPTERS -> "IFNULL((SELECT chapters_new FROM tracks WHERE tracks.manga_id = manga.manga_id), 0) DESC"
+                    ListSortOrder.UPDATED -> "IFNULL((SELECT last_chapter_date FROM tracks WHERE tracks.manga_id = manga.manga_id), 0) DESC"
+                    else -> throw IllegalArgumentException("Sort order $order is not supported")
+                },
+            ).groupBy("history.manga_id")
+            .limit(limit)
+            .build(),
+    )
+
+    @Query("SELECT manga_id FROM history WHERE deleted_at = 0")
+    abstract suspend fun findAllIds(): LongArray
+
+    @Query(
+        "SELECT manga.source AS count FROM history LEFT JOIN manga ON manga.manga_id = history.manga_id GROUP BY manga.source ORDER BY COUNT(manga.source) DESC LIMIT :limit",
+    )
+    abstract suspend fun findPopularSources(limit: Int): List<String>
+
+    @Query(
+        """SELECT tags.* FROM tags
+		LEFT JOIN manga_tags ON tags.tag_id = manga_tags.tag_id
+		INNER JOIN history ON history.manga_id = manga_tags.manga_id
+		WHERE history.deleted_at = 0
+		GROUP BY manga_tags.tag_id
+		ORDER BY COUNT(manga_tags.manga_id) DESC
+		LIMIT :limit""",
+    )
+    abstract suspend fun findPopularTags(limit: Int): List<TagEntity>
+
+    @Query("SELECT * FROM history WHERE manga_id = :id AND deleted_at = 0")
+    abstract suspend fun find(id: Long): HistoryEntity?
+
+    @Query("SELECT * FROM history WHERE manga_id = :id AND deleted_at = 0")
+    abstract fun observe(id: Long): Flow<HistoryEntity?>
+
+    @Query("SELECT COUNT(*) FROM history WHERE deleted_at = 0")
+    abstract suspend fun getCount(): Int
+
+    fun dump(): Flow<HistoryWithManga> = flow {
+        val window = 10
+        var offset = 0
+        while (currentCoroutineContext().isActive) {
+            val list = findAll(offset, window)
+            if (list.isEmpty()) {
+                break
+            }
+            offset += window
+            list.forEach { emit(it) }
+        }
+    }
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    abstract suspend fun insert(entity: HistoryEntity): Long
+
+    @Query(
+        "UPDATE history SET page = :page, chapter_id = :chapterId, scroll = :scroll, percent = :percent, updated_at = :updatedAt, chapters = :chapters, deleted_at = 0 WHERE manga_id = :mangaId",
+    )
+    abstract suspend fun update(
+        mangaId: Long,
+        page: Int,
+        chapterId: Long,
+        scroll: Float,
+        percent: Float,
+        chapters: Int,
+        updatedAt: Long,
+    ): Int
+
+    suspend fun delete(mangaId: Long) = setDeletedAt(mangaId, System.currentTimeMillis())
+
+    suspend fun recover(mangaId: Long) = setDeletedAt(mangaId, 0L)
+
+    @Query("DELETE FROM history WHERE deleted_at != 0 AND deleted_at < :maxDeletionTime")
+    abstract suspend fun gc(maxDeletionTime: Long)
+
+    suspend fun deleteAfter(minDate: Long) = setDeletedAtAfter(minDate, System.currentTimeMillis())
+
+    suspend fun deleteNotFavorite() = setDeletedAtNotFavorite(System.currentTimeMillis())
+
+    suspend fun clear() = setDeletedAtAfter(0L, System.currentTimeMillis())
+
+    suspend fun update(entity: HistoryEntity) = update(
+        mangaId = entity.mangaId,
+        page = entity.page,
+        chapterId = entity.chapterId,
+        scroll = entity.scroll,
+        percent = entity.percent,
+        chapters = entity.chaptersCount,
+        updatedAt = entity.updatedAt,
+    )
+
+    @Transaction
+    open suspend fun upsert(entity: HistoryEntity): Boolean = if (update(entity) == 0) {
+        insert(entity)
+        true
+    } else {
+        false
+    }
+
+    @Transaction
+    open suspend fun upsert(entities: Iterable<HistoryEntity>) {
+        for (e in entities) {
+            if (update(e) == 0) {
+                insert(e)
+            }
+        }
+    }
+
+    @Query("UPDATE history SET deleted_at = :deletedAt WHERE manga_id = :mangaId")
+    protected abstract suspend fun setDeletedAt(
+        mangaId: Long,
+        deletedAt: Long,
+    )
+
+    @Query("UPDATE history SET deleted_at = :deletedAt WHERE created_at >= :minDate AND deleted_at = 0")
+    protected abstract suspend fun setDeletedAtAfter(
+        minDate: Long,
+        deletedAt: Long,
+    )
+
+    @Query(
+        "UPDATE history SET deleted_at = :deletedAt WHERE deleted_at = 0 AND NOT EXISTS(SELECT * FROM favourites WHERE history.manga_id = favourites.manga_id AND favourites.deleted_at = 0 AND EXISTS(SELECT 1 FROM favourite_categories WHERE favourite_categories.category_id = favourites.category_id AND favourite_categories.deleted_at = 0))",
+    )
+    protected abstract suspend fun setDeletedAtNotFavorite(deletedAt: Long)
+
+    @Transaction
+    // Also watches what a filter can read (favourites, tags), so the filtered list updates when those change
+    @RawQuery(observedEntities = [HistoryEntity::class, MangaEntity::class, MangaTagsEntity::class, TagEntity::class, FavouriteEntity::class, FavouriteCategoryEntity::class])
+    protected abstract fun observeAllImpl(query: SupportSQLiteQuery): Flow<List<HistoryWithManga>>
+
+    override fun getCondition(option: ListFilterOption): String? = when (option) {
+        is ListFilterOption.Favorite -> "EXISTS(SELECT * FROM favourites WHERE history.manga_id = favourites.manga_id AND category_id = ${option.category.id} AND favourites.deleted_at = 0)"
+        ListFilterOption.Macro.COMPLETED -> "percent >= $PROGRESS_COMPLETED"
+        ListFilterOption.Macro.NEW_CHAPTERS -> "(SELECT chapters_new FROM tracks WHERE tracks.manga_id = history.manga_id) > 0"
+        ListFilterOption.Macro.FAVORITE -> "EXISTS(SELECT * FROM favourites WHERE history.manga_id = favourites.manga_id AND favourites.deleted_at = 0)"
+        ListFilterOption.Macro.NSFW -> "manga.nsfw = 1"
+        is ListFilterOption.Tag -> "EXISTS(SELECT * FROM manga_tags WHERE history.manga_id = manga_tags.manga_id AND tag_id = ${option.tagId})"
+        ListFilterOption.Downloaded -> "EXISTS(SELECT * FROM local_index WHERE local_index.manga_id = history.manga_id)"
+        is ListFilterOption.Source -> "manga.source = ${sqlEscapeString(option.mangaSource.name)}"
+        else -> null
+    }
+
+    /**
+     * Matches anything that identifies an entry on this screen - title, source, or the favourites list
+     * it is in - so one box narrows the list however the user thinks of it.
+     *
+     * The source part is resolved by [sourceCondition] rather than matched as text: `manga.source`
+     * stores enum names, which display titles cannot be reshaped into.
+     */
+    private fun searchCondition(query: String): String {
+        val pattern = sqlEscapeString("%$query%")
+        val sourceClause = sourceCondition(query)
+        ScreenFilterLog.condition("history", "LIKE $pattern $sourceClause")
+        return "(manga.title LIKE $pattern OR manga.alt_title LIKE $pattern $sourceClause" +
+            "OR EXISTS(SELECT 1 FROM favourites f LEFT JOIN favourite_categories c ON c.category_id = f.category_id " +
+            "WHERE f.manga_id = history.manga_id AND f.deleted_at = 0 AND c.title LIKE $pattern))"
+    }
+}
