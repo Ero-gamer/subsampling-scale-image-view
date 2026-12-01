@@ -12,8 +12,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.text.TextUtils
-import android.util.Log
 import androidx.annotation.WorkerThread
+import com.davemorrissey.labs.subscaleview.SsivLog
 import com.davemorrissey.labs.subscaleview.internal.URI_PATH_ASSET
 import com.davemorrissey.labs.subscaleview.internal.URI_SCHEME_CONTENT
 import com.davemorrissey.labs.subscaleview.internal.URI_SCHEME_FILE
@@ -99,7 +99,7 @@ public class LiJpegTurboRegionDecoder(
 			size = null
 		} catch (e: LinkageError) {
 			// Native library missing or unloadable (UnsatisfiedLinkError): never try it again, use Skia.
-			Log.w("LiJpegTurbo", "Native JPEG path unavailable", e)
+			SsivLog.w("LiJpegTurbo", "Native JPEG path unavailable", e)
 			nativeBroken = true
 			opened = 0L
 			size = null
@@ -158,12 +158,15 @@ public class LiJpegTurboRegionDecoder(
 					)
 					if (bmp != null) {
 						nativeFailures.set(0)
-						DecoderStats.onNativeTile(System.nanoTime() - start)
+						val took = System.nanoTime() - start
+						DecoderStats.onNativeTile(took)
+						SsivLog.v("SSIV") { "native tile $sRect sample=$sample ${took / 1_000_000} ms" }
 						return bmp
 					}
 					nativeFailures.incrementAndGet()
 				}
 				DecoderStats.onSkiaFallback()
+				SsivLog.d("SSIV") { "jpeg tile $sRect sample=$sample falls back to Skia" }
 			}
 			val start = System.nanoTime()
 			val dec = skiaDecoder()
@@ -172,7 +175,9 @@ public class LiJpegTurboRegionDecoder(
 				inPreferredConfig = quality.toBitmapConfig()
 			}
 			val bmp = dec.decodeRegion(sRect, options) ?: error("BitmapRegionDecoder returned null for $sRect")
-			DecoderStats.onSkiaTile(System.nanoTime() - start)
+			val skiaTook = System.nanoTime() - start
+			DecoderStats.onSkiaTile(skiaTook)
+			SsivLog.v("SSIV") { "skia tile $sRect sample=$sample ${skiaTook / 1_000_000} ms" }
 			return bmp
 		}
 	}

@@ -11,7 +11,7 @@ import android.opengl.GLES30
 import android.opengl.GLUtils
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
+import com.davemorrissey.labs.subscaleview.SsivLog
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -144,7 +144,7 @@ internal class BicubicRenderer private constructor() {
 			}
 			return renderLocked(items, originX, originY, width, height, mode, target)
 		} catch (e: Throwable) {
-			Log.w(TAG, "Bicubic render failed: $e")
+			SsivLog.w(TAG, "Bicubic render failed: $e")
 			return Result.FAILED
 		} finally {
 			lock.unlock()
@@ -227,7 +227,7 @@ internal class BicubicRenderer private constructor() {
 			GLES30.glReadPixels(0, 0, width, height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
 			val error = GLES30.glGetError()
 			if (error != GLES30.GL_NO_ERROR) {
-				Log.w(TAG, "GL error 0x${error.toString(16)} while rendering; discarding result")
+				SsivLog.w(TAG, "GL error 0x${error.toString(16)} while rendering; discarding result")
 				return Result.FAILED
 			}
 			buf.position(0)
@@ -314,7 +314,7 @@ internal class BicubicRenderer private constructor() {
 			ready = true
 			return true
 		} catch (e: Throwable) {
-			Log.w(TAG, "Bicubic renderer init failed; scaler will fall back to the default: $e")
+			SsivLog.w(TAG, "Bicubic renderer init failed; scaler will fall back to the default: $e")
 			initFailed = true
 			releaseLocked()
 			return false
