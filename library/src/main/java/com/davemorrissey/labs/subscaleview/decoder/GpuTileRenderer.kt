@@ -13,7 +13,7 @@ import android.opengl.EGLSurface
 import android.opengl.GLES30
 import android.os.Build
 import android.os.SystemClock
-import android.util.Log
+import com.davemorrissey.labs.subscaleview.SsivLog
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -455,7 +455,7 @@ public class GpuTileRenderer(
 		} catch (e: RuntimeException) {
 			// GL state may be bad (lost context, driver error): tear down, re-init on the next tile, and
 			// give up for a while after repeated failures. The tile itself is returned unfiltered.
-			Log.e(TAG, "GPU filter failed — tile returned unfiltered", e)
+			SsivLog.e(TAG, "GPU filter failed — tile returned unfiltered", e)
 			releaseLocked()
 			if (++consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
 				consecutiveErrors = 0
@@ -464,8 +464,9 @@ public class GpuTileRenderer(
 			unfiltered(bitmap, cropRect)
 		} catch (e: OutOfMemoryError) {
 			// Staging buffer / bitmap copy did not fit: drop our buffers and hand the tile back unfiltered.
-			Log.w(TAG, "GPU filter out of memory — tile returned unfiltered", e)
+			// Free first: logging allocates, so the cleanup must not depend on it
 			trimLocked(false)
+			SsivLog.w(TAG, "GPU filter out of memory — tile returned unfiltered", e)
 			unfiltered(bitmap, cropRect)
 		}
 	}
@@ -588,7 +589,7 @@ public class GpuTileRenderer(
 			}
 			return true
 		} catch (e: Exception) {
-			Log.e(TAG, "GpuTileRenderer init failed — falling back to unfiltered tiles", e)
+			SsivLog.e(TAG, "GpuTileRenderer init failed — falling back to unfiltered tiles", e)
 			retryAtMs = SystemClock.uptimeMillis() + RETRY_COOLDOWN_MS
 			releaseLocked()
 			return false
@@ -668,7 +669,7 @@ public class GpuTileRenderer(
 			build()
 			true
 		} catch (e: Exception) {
-			Log.e(TAG, "${id.file} unavailable — its stage is disabled", e)
+			SsivLog.e(TAG, "${id.file} unavailable — its stage is disabled", e)
 			failedProgs.add(id)
 			persistFailure(id)
 			false
@@ -740,7 +741,7 @@ public class GpuTileRenderer(
 				if (now - at in 0 until FAILURE_TTL_MS) failedProgs.add(id)
 			}
 		} catch (e: Exception) {
-			Log.w(TAG, "could not load persisted shader failures", e)
+			SsivLog.w(TAG, "could not load persisted shader failures", e)
 		}
 	}
 
@@ -755,7 +756,7 @@ public class GpuTileRenderer(
 			kept.add("$gpuKey#${id.file}#$now")
 			prefs().edit().putStringSet(PREF_FAILED, kept).apply()
 		} catch (e: Exception) {
-			Log.w(TAG, "could not persist shader failure", e)
+			SsivLog.w(TAG, "could not persist shader failure", e)
 		}
 	}
 

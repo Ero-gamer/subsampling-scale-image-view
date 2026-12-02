@@ -6,9 +6,9 @@ import android.content.res.AssetManager
 import android.graphics.*
 import android.net.Uri
 import android.text.TextUtils
-import android.util.Log
 import androidx.annotation.Keep
 import androidx.annotation.WorkerThread
+import com.davemorrissey.labs.subscaleview.SsivLog
 import com.davemorrissey.labs.subscaleview.internal.URI_PATH_ASSET
 import com.davemorrissey.labs.subscaleview.internal.URI_SCHEME_CONTENT
 import com.davemorrissey.labs.subscaleview.internal.URI_SCHEME_FILE
@@ -307,7 +307,7 @@ public open class SkiaPooledImageRegionDecoder @JvmOverloads constructor(
 
 	private fun debug(message: String) {
 		if (isDebug) {
-			Log.d(TAG, message)
+			SsivLog.d(TAG, message)
 		}
 	}
 
