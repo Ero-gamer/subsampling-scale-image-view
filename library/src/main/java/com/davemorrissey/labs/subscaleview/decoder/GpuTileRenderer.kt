@@ -464,8 +464,9 @@ public class GpuTileRenderer(
 			unfiltered(bitmap, cropRect)
 		} catch (e: OutOfMemoryError) {
 			// Staging buffer / bitmap copy did not fit: drop our buffers and hand the tile back unfiltered.
-			SsivLog.w(TAG, "GPU filter out of memory — tile returned unfiltered", e)
+			// Free first: logging allocates, so the cleanup must not depend on it
 			trimLocked(false)
+			SsivLog.w(TAG, "GPU filter out of memory — tile returned unfiltered", e)
 			unfiltered(bitmap, cropRect)
 		}
 	}
