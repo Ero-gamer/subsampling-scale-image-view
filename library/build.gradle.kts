@@ -77,7 +77,7 @@ kotlin {
 val javadocs by configurations.creating
 
 dependencies {
-    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.4.21")
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.5.0")
     implementation("androidx.customview:customview:1.2.0")
     javadocs("androidx.annotation:annotation:1.11.0")
     javadocs("androidx.exifinterface:exifinterface:1.4.2")

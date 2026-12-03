@@ -14,6 +14,6 @@ buildscript {
     dependencies {
         classpath("com.android.tools.build:gradle:9.5.3")
         // Built-in Kotlin (AGP 9): this only pins the KGP version AGP uses (no kotlin-android plugin applied).
-        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.21")
+        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.5.0")
     }
 }
