@@ -10,14 +10,17 @@ import android.util.Log
 public object SsivLog {
 
 	public fun interface Sink {
-		/** [priority] is an [android.util.Log] constant. May be called from any thread; must not throw. */
+		/**
+		 * [priority] is an [android.util.Log] constant. May be called from any thread. Must not throw and must not call
+		 * back into the library (for example recycle()): it can run while the library holds a lock.
+		 */
 		public fun log(priority: Int, tag: String, message: String, throwable: Throwable?)
 	}
 
 	@Volatile
 	public var sink: Sink? = null
 
-	/** Lowest [android.util.Log] priority the sink wants for the lazy [v] / [d] lines. */
+	/** Lowest [android.util.Log] priority the sink receives; applies to every line sent to it, not only [v] / [d]. */
 	@Volatile
 	public var minPriority: Int = Log.VERBOSE
 
