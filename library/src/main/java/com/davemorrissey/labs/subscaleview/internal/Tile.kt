@@ -2,6 +2,8 @@ package com.davemorrissey.labs.subscaleview.internal
 
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.graphics.RectF
+import android.os.SystemClock
 
 /**
  * A single tile in the tiled image grid.
@@ -52,6 +54,23 @@ internal class Tile {
     @JvmField
     var isValid: Boolean = false
 
+    /**
+     * Incremented by [recycle]. A background decode captures the value when it is launched and
+     * discards its result (and skips the decode entirely if it has not started yet) when the value
+     * has changed, so a tile that was evicted while queued or decoding can neither resurrect itself
+     * nor leave a second concurrent load racing the next one.
+     */
+    @Volatile
+    var epoch: Int = 0
+
+    /** Last time (uptime ms) this tile was on screen or inside the keep window; the eviction order. */
+    @JvmField
+    var lastUsed: Long = 0L
+
+    /** Memory held by [bitmap], 0 when there is none. */
+    val byteCount: Int
+        get() = bitmap?.allocationByteCount ?: 0
+
     @JvmField
     var sRect: Rect = Rect()
 
@@ -62,13 +81,44 @@ internal class Tile {
     val fileSRect: Rect = Rect()
 
     /**
+     * Whether this tile's source rect overlaps [r]. NaN-tolerant on purpose: before the first layout
+     * (no translation yet) [r] is NaN and every tile counts as intersecting.
+     */
+    fun intersects(r: RectF): Boolean = !(r.left > sRect.right || sRect.left > r.right || r.top > sRect.bottom || sRect.top > r.bottom)
+
+    /**
+     * Failed decodes since the last success / eviction / generation change. A tile that keeps failing is
+     * not re-queued on every refresh: after [MAX_FAILURES] it waits [RETRY_AFTER_MS] between attempts, so a
+     * transient failure (memory pressure, a busy file) never leaves it blank for good.
+     */
+    @JvmField
+    var failCount: Int = 0
+
+    /** Uptime (ms) of the last failed decode; only meaningful while [failCount] is above 0. */
+    @JvmField
+    var failedAt: Long = 0L
+
+    /** True when this tile belongs to the target [sampleSize] level and has no valid bitmap or load in flight. */
+    fun needsLoad(sampleSize: Int): Boolean =
+        this.sampleSize == sampleSize && !isLoading && (!isValid || bitmap == null) &&
+            (failCount < MAX_FAILURES || SystemClock.uptimeMillis() - failedAt >= RETRY_AFTER_MS)
+
+    /**
      * Recycles this tile's bitmap and resets state. **Must be called from the main thread.**
      */
     fun recycle() {
+        epoch++
         isVisible = false
         isLoading = false
         isValid = false
+        failCount = 0
+        failedAt = 0L
         bitmap?.recycle()
         bitmap = null
+    }
+
+    companion object {
+        const val MAX_FAILURES = 2
+        const val RETRY_AFTER_MS = 3_000L
     }
 }

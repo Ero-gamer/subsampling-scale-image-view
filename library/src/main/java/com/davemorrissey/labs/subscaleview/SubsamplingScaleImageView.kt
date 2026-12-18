@@ -1,6 +1,7 @@
 package com.davemorrissey.labs.subscaleview
 
 import android.annotation.SuppressLint
+import android.content.ComponentCallbacks2
 import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
@@ -15,8 +16,8 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.util.AttributeSet
-import android.util.Log
 import android.view.GestureDetector
 import android.view.GestureDetector.SimpleOnGestureListener
 import android.view.InputDevice
@@ -35,19 +36,25 @@ import androidx.lifecycle.LifecycleOwner
 import com.davemorrissey.labs.subscaleview.decoder.DecoderFactory
 import com.davemorrissey.labs.subscaleview.decoder.ImageDecoder
 import com.davemorrissey.labs.subscaleview.decoder.ImageRegionDecoder
-import com.davemorrissey.labs.subscaleview.decoder.SkiaImageDecoder
 import com.davemorrissey.labs.subscaleview.decoder.LiJpegTurboRegionDecoder
-import com.davemorrissey.labs.subscaleview.decoder.SkiaImageRegionDecoder
+import com.davemorrissey.labs.subscaleview.decoder.SkiaImageDecoder
 import com.davemorrissey.labs.subscaleview.decoder.toUri
 import com.davemorrissey.labs.subscaleview.internal.Anim
+import com.davemorrissey.labs.subscaleview.internal.BicubicRenderer
+import com.davemorrissey.labs.subscaleview.internal.BitmapScaler
 import com.davemorrissey.labs.subscaleview.internal.ClearingLifecycleObserver
 import com.davemorrissey.labs.subscaleview.internal.CompositeImageEventListener
 import com.davemorrissey.labs.subscaleview.internal.GestureListener
 import com.davemorrissey.labs.subscaleview.internal.InternalErrorHandler
 import com.davemorrissey.labs.subscaleview.internal.ScaleAndTranslate
+import com.davemorrissey.labs.subscaleview.internal.SettledScaler
 import com.davemorrissey.labs.subscaleview.internal.Tile
+import com.davemorrissey.labs.subscaleview.internal.TileDecodeDispatcher
 import com.davemorrissey.labs.subscaleview.internal.TileMap
+import com.davemorrissey.labs.subscaleview.internal.TileMemory
 import com.davemorrissey.labs.subscaleview.internal.TouchEventDelegate
+import com.davemorrissey.labs.subscaleview.internal.createBitmapDownscaler
+import com.davemorrissey.labs.subscaleview.internal.createBitmapScaler
 import com.davemorrissey.labs.subscaleview.internal.getExifOrientation
 import com.davemorrissey.labs.subscaleview.internal.isTilingEnabled
 import com.davemorrissey.labs.subscaleview.internal.panBy
@@ -72,6 +79,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 @Suppress("MemberVisibilityCanBePrivate")
@@ -122,6 +130,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 	public var orientation: Int = ORIENTATION_0
 		set(value) {
 			require(value in VALID_ORIENTATIONS)
+			if (field == value) return
 			field = value
 			reset(false)
 			invalidate()
@@ -184,7 +193,29 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 	private var maxTileWidth: Int = TILE_SIZE_AUTO
 	private var maxTileHeight: Int = TILE_SIZE_AUTO
 
-	public var backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default
+	public var backgroundDispatcher: CoroutineDispatcher = TileDecodeDispatcher.instance
+
+	/**
+	 * Upper bound on the pixel count of one decoded tile. Tiles are split further until they fit, so
+	 * a single decode never allocates more than roughly `maxTilePixels * bytesPerPixel`, whatever the
+	 * GL texture limit of the device is (on many devices that limit alone would allow a 50+ MB tile).
+	 * Set before [setImage]; a value <= 0 disables the cap.
+	 */
+	public var maxTilePixels: Int = DEFAULT_MAX_TILE_PIXELS
+
+	/**
+	 * Upper bound on the pixel count of the always-resident base layer. The base layer's sample size
+	 * is raised until it fits; sharper tiles for the visible area are streamed on top of it.
+	 * Set before [setImage]; a value <= 0 disables the cap.
+	 */
+	public var baseLayerMaxPixels: Int = DEFAULT_BASE_LAYER_MAX_PIXELS
+
+	/**
+	 * Picks the largest power-of-two sample size that still keeps the decoded tile at least as sharp as
+	 * the screen, instead of the more conservative default that oversamples up to 2x per axis (4x the
+	 * memory). Recommended on devices with little RAM. Set before [setImage].
+	 */
+	public var isTightSampling: Boolean = false
 
 	// Whether tiles should be loaded while gestures and animations are still in progress
 	public var isEagerLoadingEnabled: Boolean = true
@@ -209,12 +240,27 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 
 	// Double tap zoom behaviour
 	public var doubleTapZoomScale: Float = 1F
+
+	/**
+	 * Ascending zoom levels a double tap steps through (each one above the current scale), then back to
+	 * the minimum scale. When set it replaces [doubleTapZoomScale]; unlike re-priming that value after
+	 * every tap it cannot be raced by a quick second tap.
+	 */
+	public var doubleTapZoomStages: FloatArray? = null
 	public var doubleTapZoomStyle: Int = ZOOM_FOCUS_FIXED
 		set(value) {
 			require(value in VALID_ZOOM_STYLES)
 			field = value
 		}
-	private var doubleTapZoomDuration: Int = 500
+
+	/** Double-tap zoom animation duration in milliseconds. */
+	public var doubleTapZoomDuration: Int = 500
+		set(value) {
+			field = value.coerceAtLeast(1)
+		}
+
+	/** When false a double tap (and a quick-scale tap) no longer zooms; pinch and pan are unaffected. */
+	public var isDoubleTapZoomEnabled: Boolean = true
 
 	// Current scale and scale at start of zoom
 	public var scale: Float = 0f
@@ -274,6 +320,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 	// Tile and image decoding
 	private var decoder: ImageRegionDecoder? = null
 	private val decoderLock = ReentrantReadWriteLock(true)
+
 	// Decoder factories. Both default to BitmapQuality.STANDARD (ARGB_8888), which is
 	// the correct color depth for manga/webtoon — 8 bits per channel, full alpha, no
 	// visible banding. Override to BitmapQuality.MEMORY_SAVING (RGB_565) only for
@@ -281,9 +328,10 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 	// RGBA_F16 ("HIGH") has been removed — it doubled memory per tile with no visible
 	// benefit on standard sRGB displays.
 	public var bitmapDecoderFactory: DecoderFactory<out ImageDecoder> = SkiaImageDecoder.Factory()
+
 	// LiJpegTurboRegionDecoder is the default: it uses libjpeg-turbo (software JPEG
 	// decoder via JNI) for large JPEG strip images (height >= 5000px) to bypass the
-	// hardware HAL chroma-upsampler bug that produces coloured tint bands on some
+	// hardware HAL chroma-upsampler bug that produces colored tint bands on some
 	// devices. All other images fall back to BitmapRegionDecoder (Skia/hardware).
 	public var regionDecoderFactory: DecoderFactory<out ImageRegionDecoder> = LiJpegTurboRegionDecoder.Factory()
 
@@ -360,6 +408,90 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 			bitmapPaint?.colorFilter = value
 		}
 
+	/**
+	 * ARGB colour laid over the image after everything else is drawn (tiles, filters, scalers). A colour
+	 * mixed into [colorFilter]'s matrix is clamped together with the other adjustments, which hides the tint
+	 * wherever they already pushed a channel past white; drawing it on top mixes it with the final pixels.
+	 * Covers the image only, not the view's background. `0` (or alpha 0) draws nothing.
+	 */
+	public var overlayColor: Int = 0
+		set(value) {
+			if (field == value) return
+			field = value
+			invalidate()
+		}
+	private var overlayPaint: Paint? = null
+
+	/**
+	 * Resampling used when a bitmap is drawn magnified (zoomed in past 1:1). On Android 13+ it is
+	 * applied live every frame (AGSL, hardware canvas); on older Android it is applied once the
+	 * view stops moving (off-screen GLES 3.0). Whenever the bitmap is drawn at or below 1:1, rotated,
+	 * or the scaler cannot run, [ImageScaler.DEFAULT] is used. See [ImageScaler].
+	 */
+	public var scaler: ImageScaler = ImageScaler.DEFAULT
+		set(value) {
+			if (field != value) {
+				field = value
+				bitmapScaler = null
+				settledScaler?.release()
+				settledScaler = null
+				// A permanent GL failure disables both regimes, so a retry re-enables both.
+				isScalerFailed = false
+				isDownscalerFailed = false
+				if (value != ImageScaler.DEFAULT && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+					BicubicRenderer.instance.warmUpAsync()
+				}
+				invalidate()
+			}
+		}
+
+	/**
+	 * Resampling used when a bitmap is drawn minified (zoomed out below 1:1). Independent of
+	 * [scaler]; same delivery (AGSL live on Android 13+, settled GLES 3.0 pass before). See
+	 * [ImageDownscaler].
+	 */
+	public var downscaler: ImageDownscaler = ImageDownscaler.DEFAULT
+		set(value) {
+			if (field != value) {
+				field = value
+				bitmapDownscaler = null
+				settledScaler?.release()
+				settledScaler = null
+				isScalerFailed = false
+				isDownscalerFailed = false
+				if (value != ImageDownscaler.DEFAULT && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+					BicubicRenderer.instance.warmUpAsync()
+				}
+				invalidate()
+			}
+		}
+
+	private var bitmapScaler: BitmapScaler? = null
+	private var bitmapDownscaler: BitmapScaler? = null
+
+	// Pre-Android-13 scaler: see [SettledScaler]. Created lazily on the first eligible draw.
+	private var settledScaler: SettledScaler? = null
+	private val settleVisibleRect = Rect()
+	private val settleHost = object : SettledScaler.Host {
+		override fun isBusy(): Boolean = anim != null || isZooming || isPanning || isQuickScaling
+
+		override fun fillSignature(out: SettledScaler.Signature): Boolean = fillSettleSignature(out)
+
+		override fun collectItems(out: MutableList<BicubicRenderer.Item>): Boolean = collectSettleItems(out)
+
+		override fun onPermanentFailure() {
+			// The settled path shares one GL program for both regimes: a failure is global.
+			isScalerFailed = true
+			isDownscalerFailed = true
+			settledScaler?.release()
+			settledScaler = null
+		}
+	}
+
+	// Set when a scaler could not be created or threw while drawing; disables it until [scaler] changes.
+	private var isScalerFailed = false
+	private var isDownscalerFailed = false
+
 	private var pendingState: ImageViewState? = null
 
 	private var stateRestoreStrategy: Int = RESTORE_STRATEGY_NONE
@@ -387,6 +519,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		// screen you get maxScale=2. At 80dpi you get maxScale=4, giving full 1:1 reading
 		// zoom on typical phone screens. On lower-DPI devices like Android TV (96dpi) the
 		// old value of 160 meant maxScale<1 — impossible to zoom IN at all.
+		TileMemory.register(this)
 		setMinimumDpi(80)
 		setDoubleTapZoomDpi(80)
 		setMinimumTileDpi(320)
@@ -456,7 +589,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 						Bitmap.createBitmap(
 							imageSource.bitmap,
 							region.left,
-							region.right,
+							region.top,
 							region.width(),
 							region.height(),
 						),
@@ -487,9 +620,65 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 	public open fun recycle() {
 		reset(true)
 		bitmapPaint = null
+		bitmapScaler = null
+		bitmapDownscaler = null
+		settledScaler?.release()
+		settledScaler = null
 		debugTextPaint = null
 		debugLinePaint = null
 		tileBgPaint = null
+	}
+
+	/**
+	 * Re-evaluates which tiles are needed. Call when something outside this view changed what part of
+	 * it is on screen (see [computeTileWindow]) without this view being redrawn, e.g. its parent list
+	 * scrolled.
+	 */
+	public fun requestTileRefresh() {
+		if (isReadySent) {
+			refreshRequiredTiles(load = true)
+		}
+	}
+
+	/**
+	 * Releases decoded tiles in response to [android.content.ComponentCallbacks2.onTrimMemory].
+	 * Everything dropped is re-decoded on demand; the base layer is only dropped once the app is in
+	 * the background, where the next draw rebuilds it.
+	 */
+	public fun trimMemory(level: Int) {
+		val tiles = tileMap ?: return
+		when {
+			level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE -> {
+				tiles.recycleAll()
+				tileMap = null
+				invalidate()
+			}
+
+			level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+				for (layer in tiles.values) {
+					for (tile in layer) {
+						if (tile.sampleSize != fullImageSampleSize) tile.recycle()
+					}
+				}
+			}
+
+			level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+				viewRectToSource(0f, 0f, width.toFloat(), height.toFloat(), strictSRect)
+				for (layer in tiles.values) {
+					for (tile in layer) {
+						if (tile.sampleSize != fullImageSampleSize && !tile.intersects(strictSRect)) tile.recycle()
+					}
+				}
+			}
+		}
+	}
+
+	override fun onWindowVisibilityChanged(visibility: Int) {
+		super.onWindowVisibilityChanged(visibility)
+		if (visibility == VISIBLE && isReadySent) {
+			refreshRequiredTiles(load = true)
+			invalidate()
+		}
 	}
 
 	@CheckResult
@@ -521,7 +710,24 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 	public fun setMinimumTileDpi(minimumTileDpi: Int) {
 		val metrics = resources.displayMetrics
 		val averageDpi = (metrics.xdpi + metrics.ydpi) / 2
-		this.minimumTileDpi = minOf(averageDpi, minimumTileDpi.toFloat()).toInt()
+		val newDpi = minOf(averageDpi, minimumTileDpi.toFloat()).toInt()
+		if (newDpi == this.minimumTileDpi) return
+		this.minimumTileDpi = newDpi
+		if (isReady) {
+			reset(false)
+			invalidate()
+		}
+	}
+
+	/**
+	 * Sets the maximum tile size in pixels. Smaller tiles reduce peak memory at the cost of
+	 * more decode calls while panning. Use [TILE_SIZE_AUTO] to let SSIV use the canvas maximum.
+	 * Safe to call before or after image load — triggers a reset+redraw if already ready.
+	 */
+	public fun setMaxTileSize(maxWidth: Int, maxHeight: Int) {
+		if (maxWidth == maxTileWidth && maxHeight == maxTileHeight) return
+		this.maxTileWidth = maxWidth
+		this.maxTileHeight = maxHeight
 		if (isReady) {
 			reset(false)
 			invalidate()
@@ -642,72 +848,79 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 							tileBgPaint?.let {
 								canvas.drawRect(tile.vRect, it)
 							}
-							if (matrix2 == null) {
-								matrix2 = Matrix()
+							// ORIENTATION_0 (always, in the reader): the matrix would be plain scale + translate onto
+							// vRect, which drawBitmap(src, null, dst) does without the per-tile setPolyToPoly JNI call.
+							val rotation = getRequiredRotation()
+							if (rotation != ORIENTATION_0) {
+								if (matrix2 == null) {
+									matrix2 = Matrix()
+								}
+								matrix2!!.reset()
+								setMatrixArray(
+									srcArray,
+									0f,
+									0f,
+									tileBitmap.width.toFloat(),
+									0f,
+									tileBitmap.width.toFloat(),
+									tileBitmap.height.toFloat(),
+									0f,
+									tileBitmap.height.toFloat(),
+								)
+								if (rotation == ORIENTATION_90) {
+									setMatrixArray(
+										dstArray,
+										tile.vRect.right.toFloat(),
+										tile.vRect.top.toFloat(),
+										tile.vRect.right.toFloat(),
+										tile.vRect.bottom.toFloat(),
+										tile.vRect.left.toFloat(),
+										tile.vRect.bottom.toFloat(),
+										tile.vRect.left.toFloat(),
+										tile.vRect.top.toFloat(),
+									)
+								} else if (rotation == ORIENTATION_180) {
+									setMatrixArray(
+										dstArray,
+										tile.vRect.right.toFloat(),
+										tile.vRect.bottom.toFloat(),
+										tile.vRect.left.toFloat(),
+										tile.vRect.bottom.toFloat(),
+										tile.vRect.left.toFloat(),
+										tile.vRect.top.toFloat(),
+										tile.vRect.right.toFloat(),
+										tile.vRect.top.toFloat(),
+									)
+								} else if (rotation == ORIENTATION_270) {
+									setMatrixArray(
+										dstArray,
+										tile.vRect.left.toFloat(),
+										tile.vRect.bottom.toFloat(),
+										tile.vRect.left.toFloat(),
+										tile.vRect.top.toFloat(),
+										tile.vRect.right.toFloat(),
+										tile.vRect.top.toFloat(),
+										tile.vRect.right.toFloat(),
+										tile.vRect.bottom.toFloat(),
+									)
+								}
+								matrix2!!.setPolyToPoly(srcArray, 0, dstArray, 0, 4)
 							}
-							matrix2!!.reset()
-							setMatrixArray(
-								srcArray,
-								0f,
-								0f,
-								tileBitmap.width.toFloat(),
-								0f,
-								tileBitmap.width.toFloat(),
-								tileBitmap.height.toFloat(),
-								0f,
-								tileBitmap.height.toFloat(),
-							)
-							if (getRequiredRotation() == ORIENTATION_0) {
-								setMatrixArray(
-									dstArray,
+							if (!drawWithScaler(
+									canvas,
+									tileBitmap,
 									tile.vRect.left.toFloat(),
 									tile.vRect.top.toFloat(),
-									tile.vRect.right.toFloat(),
-									tile.vRect.top.toFloat(),
-									tile.vRect.right.toFloat(),
-									tile.vRect.bottom.toFloat(),
-									tile.vRect.left.toFloat(),
-									tile.vRect.bottom.toFloat(),
+									tile.vRect.width().toFloat() / tileBitmap.width,
+									tile.vRect.height().toFloat() / tileBitmap.height,
 								)
-							} else if (getRequiredRotation() == ORIENTATION_90) {
-								setMatrixArray(
-									dstArray,
-									tile.vRect.right.toFloat(),
-									tile.vRect.top.toFloat(),
-									tile.vRect.right.toFloat(),
-									tile.vRect.bottom.toFloat(),
-									tile.vRect.left.toFloat(),
-									tile.vRect.bottom.toFloat(),
-									tile.vRect.left.toFloat(),
-									tile.vRect.top.toFloat(),
-								)
-							} else if (getRequiredRotation() == ORIENTATION_180) {
-								setMatrixArray(
-									dstArray,
-									tile.vRect.right.toFloat(),
-									tile.vRect.bottom.toFloat(),
-									tile.vRect.left.toFloat(),
-									tile.vRect.bottom.toFloat(),
-									tile.vRect.left.toFloat(),
-									tile.vRect.top.toFloat(),
-									tile.vRect.right.toFloat(),
-									tile.vRect.top.toFloat(),
-								)
-							} else if (getRequiredRotation() == ORIENTATION_270) {
-								setMatrixArray(
-									dstArray,
-									tile.vRect.left.toFloat(),
-									tile.vRect.bottom.toFloat(),
-									tile.vRect.left.toFloat(),
-									tile.vRect.top.toFloat(),
-									tile.vRect.right.toFloat(),
-									tile.vRect.top.toFloat(),
-									tile.vRect.right.toFloat(),
-									tile.vRect.bottom.toFloat(),
-								)
+							) {
+								if (rotation == ORIENTATION_0) {
+									canvas.drawBitmap(tileBitmap, null, tile.vRect, bitmapPaint)
+								} else {
+									canvas.drawBitmap(tileBitmap, matrix2!!, bitmapPaint)
+								}
 							}
-							matrix2!!.setPolyToPoly(srcArray, 0, dstArray, 0, 4)
-							canvas.drawBitmap(tileBitmap, matrix2!!, bitmapPaint)
 							if (isDebugDrawingEnabled) {
 								canvas.drawRect(tile.vRect, debugLinePaint!!)
 							}
@@ -768,8 +981,12 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 				matrix2!!.mapRect(sRect)
 				canvas.drawRect(sRect!!, tileBgPaint!!)
 			}
-			canvas.drawBitmap(bitmap!!, matrix2!!, bitmapPaint)
+			if (!drawWithScaler(canvas, bitmap!!, vTranslate!!.x, vTranslate!!.y, xScale, yScale)) {
+				canvas.drawBitmap(bitmap!!, matrix2!!, bitmapPaint)
+			}
 		}
+		drawSettledOverlay(canvas)
+		drawOverlayColor(canvas)
 		if (isDebugDrawingEnabled) {
 			canvas.drawText(
 				"Scale: " + String.format(Locale.ENGLISH, "%.2f", scale) + " (" + String.format(
@@ -809,6 +1026,190 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		}
 	}
 
+	/**
+	 * Draws [source] through the selected [scaler] (magnified) or [downscaler] (minified) and
+	 * returns `true`, or returns `false` (having drawn nothing) when the caller must draw with the
+	 * default bilinear path. Only unrotated hardware-canvas draws whose scale is clearly above or
+	 * clearly below 1 on both axes qualify.
+	 */
+	private fun drawWithScaler(
+		canvas: Canvas,
+		source: Bitmap,
+		originX: Float,
+		originY: Float,
+		scaleX: Float,
+		scaleY: Float,
+	): Boolean {
+		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+		val magnified = scaleX > MIN_SCALER_MAGNIFICATION && scaleY > MIN_SCALER_MAGNIFICATION
+		val minified = scaleX < MAX_DOWNSCALER_SCALE && scaleY < MAX_DOWNSCALER_SCALE
+		if (magnified) {
+			if (scaler == ImageScaler.DEFAULT || isScalerFailed) return false
+		} else if (minified) {
+			if (downscaler == ImageDownscaler.DEFAULT || isDownscalerFailed) return false
+		} else {
+			return false
+		}
+		if (!canvas.isHardwareAccelerated || getRequiredRotation() != ORIENTATION_0) return false
+		return try {
+			val impl = if (magnified) {
+				bitmapScaler ?: createBitmapScaler(scaler)?.also { bitmapScaler = it }
+			} else {
+				bitmapDownscaler ?: createBitmapDownscaler(downscaler)?.also { bitmapDownscaler = it }
+			}
+			if (impl == null) {
+				if (magnified) isScalerFailed = true else isDownscalerFailed = true
+				false
+			} else {
+				impl.draw(canvas, source, originX, originY, scaleX, scaleY, colorFilter)
+				true
+			}
+		} catch (e: Throwable) {
+			SsivLog.w(TAG, "Scaler failed, falling back to the default (magnified=$magnified): $e")
+			if (magnified) {
+				isScalerFailed = true
+				bitmapScaler = null
+			} else {
+				isDownscalerFailed = true
+				bitmapDownscaler = null
+			}
+			false
+		}
+	}
+
+	override fun onDetachedFromWindow() {
+		// Free the viewport-sized overlay (and cancel its pending bake) while off-screen, and drop
+		// the AGSL scaler, which keeps a reference to the last bitmap it drew.
+		settledScaler?.release()
+		settledScaler = null
+		bitmapScaler = null
+		bitmapDownscaler = null
+		touchEventDelegate.reset() // drops a pending long-click so it cannot fire on the next image
+		super.onDetachedFromWindow()
+	}
+
+	/** Draws [overlayColor] over the displayed image rectangle (axis aligned for every supported rotation). */
+	private fun drawOverlayColor(canvas: Canvas) {
+		val color = overlayColor
+		if (Color.alpha(color) == 0 || vTranslate == null) return
+		val x0 = sourceToViewX(0f)
+		val y0 = sourceToViewY(0f)
+		val x1 = sourceToViewX(sWidth().toFloat())
+		val y1 = sourceToViewY(sHeight().toFloat())
+		val paint = overlayPaint ?: Paint().also { overlayPaint = it }
+		paint.color = color
+		canvas.drawRect(minOf(x0, x1), minOf(y0, y1), maxOf(x0, x1), maxOf(y0, y1), paint)
+	}
+
+	/** Draws (or schedules) the settled bicubic overlay used below Android 13. */
+	private fun drawSettledOverlay(canvas: Canvas) {
+		val magnifyOff = scaler == ImageScaler.DEFAULT || isScalerFailed
+		val minifyOff = downscaler == ImageDownscaler.DEFAULT || isDownscalerFailed
+		if ((magnifyOff && minifyOff) || Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+			settledScaler?.let {
+				it.release()
+				settledScaler = null
+			}
+			return
+		}
+		val settled = settledScaler ?: SettledScaler(this, settleHost).also { settledScaler = it }
+		settled.onDraw(canvas, colorFilter)
+	}
+
+	/**
+	 * Describes what [onDraw] currently draws. Returns `false` when a settled overlay must not be
+	 * used: not ready, rotated, a tile background is set, tiles are still missing, or the content is
+	 * not magnified.
+	 */
+	private fun fillSettleSignature(out: SettledScaler.Signature): Boolean {
+		val translate = vTranslate ?: return false
+		if (!isReady || tileBgPaint != null || getRequiredRotation() != ORIENTATION_0) return false
+		if (width <= 0 || height <= 0) return false
+		val visible = settleVisibleRect
+		if (!getLocalVisibleRect(visible) || visible.isEmpty) return false
+		var hash = 1
+		var minMagnification = Float.MAX_VALUE
+		var maxMagnification = 0f
+		val drawn = forEachDrawnBitmap { drawnBitmap, _, _, sx, sy ->
+			hash = 31 * hash + System.identityHashCode(drawnBitmap)
+			minMagnification = minOf(minMagnification, sx, sy)
+			maxMagnification = maxOf(maxMagnification, sx, sy)
+		}
+		if (!drawn) return false
+		// All drawn bitmaps must be in the same regime: magnified (bicubic) or minified (DPID).
+		val magnified = minMagnification > MIN_SCALER_MAGNIFICATION && !(scaler == ImageScaler.DEFAULT || isScalerFailed)
+		val minified = maxMagnification < MAX_DOWNSCALER_SCALE && !(downscaler == ImageDownscaler.DEFAULT || isDownscalerFailed)
+		if (!magnified && !minified) return false
+		out.minify = !magnified
+		out.scaler = if (magnified) scaler else ImageScaler.DEFAULT
+		out.scale = scale
+		out.translateX = translate.x
+		out.translateY = translate.y
+		out.viewWidth = width
+		out.viewHeight = height
+		out.visible.set(visible)
+		out.contentHash = hash
+		return true
+	}
+
+	/** Lists the currently drawn bitmaps that intersect the visible area. */
+	private fun collectSettleItems(out: MutableList<BicubicRenderer.Item>): Boolean {
+		val visible = settleVisibleRect
+		if (!getLocalVisibleRect(visible)) return false
+		return forEachDrawnBitmap { drawnBitmap, x, y, sx, sy ->
+			if (x < visible.right && y < visible.bottom &&
+				x + drawnBitmap.width * sx > visible.left && y + drawnBitmap.height * sy > visible.top
+			) {
+				out.add(BicubicRenderer.Item(drawnBitmap, x, y, sx, sy))
+			}
+		}
+	}
+
+	/**
+	 * Mirrors exactly which bitmaps [onDraw] draws (same layer choice, same placement) and calls
+	 * [action] with (bitmap, left, top, destination pixels per source pixel x/y) for each. Returns
+	 * `false` if nothing complete can be drawn (missing tiles, no bitmap).
+	 */
+	private inline fun forEachDrawnBitmap(action: (Bitmap, Float, Float, Float, Float) -> Unit): Boolean {
+		val tiles = tileMap
+		if (tiles != null && isBaseLayerReady()) {
+			val sampleSize = calculateInSampleSize(scale).coerceAtMost(fullImageSampleSize)
+			if (tiles.hasMissingTiles(sampleSize)) return false
+			val layer = tiles[sampleSize] ?: return false
+			var any = false
+			for (tile in layer) {
+				val tileBitmap = tile.bitmap
+				if (tileBitmap == null || tileBitmap.isRecycled) continue
+				sourceToViewRect(tile.sRect, tile.vRect)
+				action(
+					tileBitmap,
+					tile.vRect.left.toFloat(),
+					tile.vRect.top.toFloat(),
+					tile.vRect.width().toFloat() / tileBitmap.width,
+					tile.vRect.height().toFloat() / tileBitmap.height,
+				)
+				any = true
+			}
+			return any
+		}
+		val wholeBitmap = bitmap
+		val translate = vTranslate
+		if (wholeBitmap != null && !wholeBitmap.isRecycled && translate != null) {
+			var xScale = scale
+			var yScale = scale
+			if (bitmapIsPreview) {
+				xScale = scale * (sWidth.toFloat() / wholeBitmap.width)
+				yScale = scale * (sHeight.toFloat() / wholeBitmap.height)
+			} else if (_downSampling != 1) {
+				xScale *= _downSampling
+				yScale *= _downSampling
+			}
+			action(wholeBitmap, translate.x, translate.y, xScale, yScale)
+			return true
+		}
+		return false
+	}
+
 	private fun getMaxBitmapDimensions(canvas: Canvas) = Point(
 		minOf(canvas.maximumBitmapWidth, maxTileWidth),
 		minOf(canvas.maximumBitmapHeight, maxTileHeight),
@@ -820,10 +1221,21 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		fitToBounds(true, satTemp!!)
 
 		fullImageSampleSize = calculateInSampleSize(satTemp!!.scale)
-		if (fullImageSampleSize > 1) {
+		if (fullImageSampleSize > 1 && !isTightSampling) {
 			fullImageSampleSize /= 2
 		}
-		if (fullImageSampleSize == 1 && sRegion == null && sWidth() < maxTileDimensions.x && sHeight() < maxTileDimensions.y) {
+		val basePixelCap = baseLayerMaxPixels
+		if (basePixelCap > 0) {
+			val totalPixels = sWidth().toLong() * sHeight()
+			while (fullImageSampleSize < MAX_SAMPLE_SIZE &&
+				totalPixels / (fullImageSampleSize.toLong() * fullImageSampleSize) > basePixelCap
+			) {
+				fullImageSampleSize *= 2
+			}
+		}
+		if (fullImageSampleSize == 1 && sRegion == null && sWidth() < maxTileDimensions.x && sHeight() < maxTileDimensions.y &&
+			(maxTilePixels <= 0 || sWidth().toLong() * sHeight() <= maxTilePixels)
+		) {
 			decoder?.recycle()
 			decoder = null
 			loadBitmap(uri!!, false)
@@ -848,7 +1260,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 			try {
 				anim?.listener?.onInterruptedByUser()
 			} catch (e: Exception) {
-				Log.w(TAG, "Error thrown by animation listener", e)
+				SsivLog.w(TAG, "Error thrown by animation listener", e)
 			}
 			null
 		}
@@ -893,13 +1305,9 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		return viewToSourceCoord(mX.toFloat(), mY.toFloat(), outPoint)
 	}
 
-	public fun viewToSourceCoord(vxy: PointF): PointF? {
-		return viewToSourceCoord(vxy.x, vxy.y, PointF())
-	}
+	public fun viewToSourceCoord(vxy: PointF): PointF? = viewToSourceCoord(vxy.x, vxy.y, PointF())
 
-	public fun viewToSourceCoord(vx: Float, vy: Float): PointF? {
-		return viewToSourceCoord(vx, vy, PointF())
-	}
+	public fun viewToSourceCoord(vx: Float, vy: Float): PointF? = viewToSourceCoord(vx, vy, PointF())
 
 	private fun initialiseTileMap(maxTileDimensions: Point) {
 		tileMap?.recycleAll()
@@ -925,6 +1333,32 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 				yTiles += 1
 				sTileHeight = sHeight() / yTiles
 				subTileHeight = sTileHeight / sampleSize
+			}
+			val pixelCap = maxTilePixels
+			if (pixelCap > 0) {
+				while (subTileWidth.toLong() * subTileHeight > pixelCap) {
+					val canSplitHeight = sHeight() / (yTiles + 1) / sampleSize >= MIN_TILE_SIDE
+					val canSplitWidth = sWidth() / (xTiles + 1) / sampleSize >= MIN_TILE_SIDE
+					if (canSplitHeight && (subTileHeight >= subTileWidth || !canSplitWidth)) {
+						yTiles += 1
+						sTileHeight = sHeight() / yTiles
+						subTileHeight = sTileHeight / sampleSize
+					} else if (canSplitWidth) {
+						xTiles += 1
+						sTileWidth = sWidth() / xTiles
+						subTileWidth = sTileWidth / sampleSize
+					} else {
+						break
+					}
+				}
+			}
+			// Tile origins on multiples of 16 source pixels let the JPEG decoder decode every tile straight
+			// into its bitmap (MCU aligned crop == tile, no staging buffer or row copy).
+			val alignedW = alignTileSide(sTileWidth, xTiles, sWidth(), sampleSize, maxTileDimensions.x)
+			val alignedH = alignTileSide(sTileHeight, yTiles, sHeight(), sampleSize, maxTileDimensions.y)
+			if (pixelCap <= 0 || (alignedW / sampleSize).toLong() * (alignedH / sampleSize) <= pixelCap) {
+				sTileWidth = alignedW
+				sTileHeight = alignedH
 			}
 			val tileGrid = ArrayList<Tile>(xTiles * yTiles)
 			for (x in 0 until xTiles) {
@@ -952,6 +1386,19 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		}
 	}
 
+	/**
+	 * Rounds a tile side up to a multiple of [TILE_ALIGNMENT] when that keeps the decoded tile within
+	 * [maxSub] and leaves a last tile of at least [TILE_ALIGNMENT] pixels; otherwise returns [tile] unchanged.
+	 */
+	private fun alignTileSide(tile: Int, tiles: Int, total: Int, sampleSize: Int, maxSub: Int): Int {
+		if (tiles <= 1 || tile < TILE_ALIGNMENT * 2) return tile
+		val up = (tile + TILE_ALIGNMENT - 1) / TILE_ALIGNMENT * TILE_ALIGNMENT
+		if (up == tile) return tile
+		if (up / sampleSize + tiles + 1 > maxSub) return tile
+		if ((tiles - 1).toLong() * up > total - TILE_ALIGNMENT) return tile
+		return up
+	}
+
 	public fun viewToSourceCoord(vx: Float, vy: Float, sTarget: PointF): PointF? {
 		if (vTranslate == null) {
 			return null
@@ -968,18 +1415,12 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		return sy * scale + (vTranslate ?: return Float.NaN).y
 	}
 
-	public fun sourceToViewCoord(sxy: PointF): PointF? {
-		return sourceToViewCoord(sxy.x, sxy.y, PointF())
-	}
+	public fun sourceToViewCoord(sxy: PointF): PointF? = sourceToViewCoord(sxy.x, sxy.y, PointF())
 
-	public fun sourceToViewCoord(sx: Float, sy: Float): PointF? {
-		return sourceToViewCoord(sx, sy, PointF())
-	}
+	public fun sourceToViewCoord(sx: Float, sy: Float): PointF? = sourceToViewCoord(sx, sy, PointF())
 
 	@CheckResult
-	public fun sourceToViewCoord(sxy: PointF, vTarget: PointF): PointF? {
-		return sourceToViewCoord(sxy.x, sxy.y, vTarget)
-	}
+	public fun sourceToViewCoord(sxy: PointF, vTarget: PointF): PointF? = sourceToViewCoord(sxy.x, sxy.y, vTarget)
 
 	@CheckResult
 	public fun sourceToViewCoord(sx: Float, sy: Float, vTarget: PointF): PointF? {
@@ -1052,17 +1493,32 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		satTemp = null
 		matrix2 = null
 		sRect = null
+		settledScaler?.release() // the overlay belongs to the previous image
 		if (isNewImage) {
+			// A custom minimum belongs to the image it was computed for; keeping it would fit the next
+			// image (of another size) to the previous one's scale until the host sets it again.
+			_minScale = 0f
+			observedBytesPerPixel = 0
 			coroutineScope.coroutineContext[Job]?.cancelChildren()
 			// BUG 2 FIX: increment generation so any in-flight tile loads are discarded.
 			tileGeneration.incrementAndGet()
 			uri = null
-			decoderLock.writeLock().lock()
-			try {
-				decoder?.recycle()
-				decoder = null
-			} finally {
-				decoderLock.writeLock().unlock()
+			// Release the decoder off the main thread: it can only be released once no decode is running
+			// on it, and waiting for that here froze scrolling whenever a page was recycled mid-decode.
+			val oldDecoder = decoder
+			decoder = null
+			if (oldDecoder != null) {
+				val lock = decoderLock
+				TileDecodeDispatcher.cleanup.execute {
+					lock.writeLock().lock()
+					try {
+						oldDecoder.recycle()
+					} catch (_: Exception) {
+						// nothing left to release
+					} finally {
+						lock.writeLock().unlock()
+					}
+				}
 			}
 			bitmap?.let {
 				if (!bitmapIsCached) {
@@ -1097,34 +1553,145 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		}
 	}
 
+	/**
+	 * The rectangle, in this view's own coordinates, inside which tiles are decoded. Defaults to the
+	 * view bounds. A host that scrolls this view inside a larger container (a webtoon list) overrides
+	 * it to be the visible part of the container plus a prefetch margin, so tiles of a view that is
+	 * mostly off-screen are not decoded eagerly.
+	 */
+	protected open fun computeTileWindow(out: Rect) {
+		out.set(0, 0, width, height)
+	}
+
+	/**
+	 * Extra margin, in view pixels, around [computeTileWindow] inside which an already decoded tile
+	 * is kept (not newly loaded). Hysteresis: stops tiles at the window edge from being evicted and
+	 * re-decoded on every small scroll.
+	 */
+	protected open val tileKeepSlop: Int
+		get() = 0
+
+	private val tileWindowRect = Rect()
+	private val strictSRect = RectF()
+	private val loadSRect = RectF()
+	private val keepSRect = RectF()
+
+	private fun viewRectToSource(
+		left: Float,
+		top: Float,
+		right: Float,
+		bottom: Float,
+		out: RectF,
+	) {
+		out.set(viewToSourceX(left), viewToSourceY(top), viewToSourceX(right), viewToSourceY(bottom))
+	}
+
 	@JvmSynthetic
 	internal fun refreshRequiredTiles(load: Boolean) {
-		if (decoder == null) {
-			return
-		}
+		val decoder = decoder ?: return
 		val tiles = tileMap?.values ?: return
 		val sampleSize = minOf(fullImageSampleSize, calculateInSampleSize(scale))
 
+		viewRectToSource(0f, 0f, width.toFloat(), height.toFloat(), strictSRect)
+		computeTileWindow(tileWindowRect)
+		val w = tileWindowRect
+		viewRectToSource(w.left.toFloat(), w.top.toFloat(), w.right.toFloat(), w.bottom.toFloat(), loadSRect)
+		val slop = tileKeepSlop.toFloat()
+		viewRectToSource(w.left - slop, w.top - slop, w.right + slop, w.bottom + slop, keepSRect)
+		val now = SystemClock.uptimeMillis()
+		// While the host is scrolling too fast to read, only the base layer is (re)loaded: detail tiles
+		// for content that is flying past would be decoded, drawn for a frame or two and thrown away.
+		val deferDetail = load && isTileLoadingDeferred()
+
+		// Two passes so that tiles on screen are queued ahead of prefetch tiles (the pool is FIFO).
 		for (value in tiles) {
 			for (tile in value) {
-				val isTileOutdated = !tile.isValid
-				if (tile.sampleSize < sampleSize || tile.sampleSize > sampleSize && tile.sampleSize != fullImageSampleSize) {
-					tile.recycle()
-				}
-				if (tile.sampleSize == sampleSize) {
-					if (tileVisible(tile)) {
-						tile.isVisible = true
-						if (!tile.isLoading && (isTileOutdated || tile.bitmap == null) && load) {
-							loadTile(decoder!!, tile)
-						}
-					} else if (tile.sampleSize != fullImageSampleSize) {
-						tile.recycle()
-					}
-				} else if (tile.sampleSize == fullImageSampleSize) {
-					tile.isVisible = true
+				refreshTile(tile, sampleSize, now)
+				if (load && tile.isVisible && tile.needsLoad(sampleSize) &&
+					(!deferDetail || tile.sampleSize == fullImageSampleSize)
+				) {
+					loadTile(decoder, tile)
 				}
 			}
 		}
+		// Decoders whose regions are costly (WebP, PNG) skip off-screen prefetch: those tiles stay in the
+		// low-resolution base layer until they are scrolled into view.
+		// When the load window is the view itself (pager views) every tile it touches is already handled by
+		// the visible pass above, so this scan could not find anything.
+		val windowIsView = w.left == 0 && w.top == 0 && w.right == width && w.bottom == height
+		if (load && !deferDetail && !windowIsView && decoder.isRegionDecodeCheap) {
+			TileMemory.beginPass()
+			val budget = tileBudgetBytes
+			for (value in tiles) {
+				for (tile in value) {
+					if (!tile.isVisible && tile.needsLoad(sampleSize) && tile.intersects(loadSRect) &&
+						TileMemory.tryReserve(estimatedBytes(tile), budget)
+					) {
+						loadTile(decoder, tile)
+					}
+				}
+			}
+		}
+	}
+
+	/** Whether decoding of detail tiles is postponed right now (see [refreshRequiredTiles]). */
+	protected open fun isTileLoadingDeferred(): Boolean = false
+
+	/** Bytes per pixel of the tiles this view really decodes (2 for RGB_565, 4 for ARGB_8888); 0 = unknown yet. */
+	@Volatile
+	private var observedBytesPerPixel = 0
+
+	private fun estimatedBytes(tile: Tile): Long {
+		val step = (tile.sampleSize * downSampling).coerceAtLeast(1)
+		val bpp = observedBytesPerPixel.takeIf { it > 0 } ?: BYTES_PER_PIXEL.toInt()
+		return tile.sRect.width().toLong() / step * (tile.sRect.height().toLong() / step) * bpp
+	}
+
+	/** Memory held by this view's tile bitmaps. */
+	internal fun residentTileBytes(): Long {
+		var total = 0L
+		val map = tileMap ?: return 0L
+		for (layer in map.values) {
+			for (tile in layer) total += tile.byteCount
+		}
+		return total
+	}
+
+	/** Adds the tiles that may be evicted to free memory: decoded, off screen, not the base layer. */
+	internal fun collectEvictableTiles(out: MutableList<Tile>) {
+		val map = tileMap ?: return
+		for (layer in map.values) {
+			for (tile in layer) {
+				if (tile.bitmap != null && !tile.isVisible && tile.sampleSize != fullImageSampleSize) out.add(tile)
+			}
+		}
+	}
+
+	/** Updates the eviction / visibility state of [tile] for the current target [sampleSize]. */
+	private fun refreshTile(
+		tile: Tile,
+		sampleSize: Int,
+		now: Long,
+	) {
+		if (tile.sampleSize < sampleSize || (tile.sampleSize > sampleSize && tile.sampleSize != fullImageSampleSize)) {
+			tile.recycle()
+		}
+		if (tile.sampleSize == sampleSize) {
+			if (tile.sampleSize == fullImageSampleSize) {
+				// The base layer is always resident; it is never windowed or evicted.
+				tile.isVisible = true
+			} else if (tile.intersects(strictSRect)) {
+				tile.isVisible = true
+			} else {
+				tile.isVisible = false
+				if (!tile.intersects(keepSRect)) {
+					tile.recycle()
+				}
+			}
+		} else if (tile.sampleSize == fullImageSampleSize) {
+			tile.isVisible = true
+		}
+		if (tile.isVisible || tile.intersects(keepSRect)) tile.lastUsed = now
 	}
 
 	private fun invalidateTiles() {
@@ -1145,15 +1712,6 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		}
 	}
 
-	private fun tileVisible(tile: Tile): Boolean {
-		val sVisLeft = viewToSourceX(0f)
-		val sVisRight = viewToSourceX(width.toFloat())
-		val sVisTop = viewToSourceY(0f)
-		val sVisBottom = viewToSourceY(height.toFloat())
-		val sRect = tile.sRect
-		return !(sVisLeft > sRect.right || sRect.left > sVisRight || sVisTop > sRect.bottom || sRect.top > sVisBottom)
-	}
-
 	private fun calculateInSampleSize(scale: Float): Int {
 		@Suppress("NAME_SHADOWING")
 		var scale = scale
@@ -1168,6 +1726,14 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		var inSampleSize = 1
 		if (reqWidth == 0 || reqHeight == 0) {
 			return 32
+		}
+		if (isTightSampling) {
+			val ratio = minOf(sHeight().toFloat() / reqHeight, sWidth().toFloat() / reqWidth)
+			var tight = 1
+			while (tight < MAX_SAMPLE_SIZE && tight * 2 <= ratio) {
+				tight *= 2
+			}
+			return tight
 		}
 		if (sHeight() > reqHeight || sWidth() > reqWidth) {
 			val heightRatio = (sHeight().toFloat() / reqHeight.toFloat()).roundToInt()
@@ -1222,12 +1788,10 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 	}
 
 	@AnyThread
-	private fun getRequiredRotation(): Int {
-		return if (orientation == ORIENTATION_USE_EXIF) {
-			sOrientation
-		} else {
-			orientation
-		}
+	private fun getRequiredRotation(): Int = if (orientation == ORIENTATION_USE_EXIF) {
+		sOrientation
+	} else {
+		orientation
 	}
 
 	@Synchronized
@@ -1256,20 +1820,26 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 						bitmapDecoderFactory.make().decode(context, source, downSampling)
 					}
 				}
-				val orientation = async {
-					runInterruptible(backgroundDispatcher) {
-						getExifOrientation(context, source)
+				// EXIF is only consulted for ORIENTATION_USE_EXIF; reading it costs a file open + parse
+				// (and a zip directory parse for archive sources) per page.
+				val orientation = if (!preview && this@SubsamplingScaleImageView.orientation == ORIENTATION_USE_EXIF) {
+					async {
+						runInterruptible(backgroundDispatcher) {
+							getExifOrientation(context, source)
+						}
 					}
+				} else {
+					null
 				}
 				if (preview) {
 					onPreviewLoaded(bitmap.await())
 				} else {
-					onImageLoaded(bitmap.await(), orientation.await(), false)
+					onImageLoaded(bitmap.await(), orientation?.await() ?: ORIENTATION_0, false)
 				}
 			} catch (e: CancellationException) {
 				throw e
 			} catch (error: Throwable) {
-				Log.e(TAG, "Failed to load bitmap", error)
+				SsivLog.e(TAG, "Failed to load bitmap", error)
 				if (preview) {
 					onImageEventListeners.onPreviewLoadError(error)
 				} else {
@@ -1281,15 +1851,24 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 
 	private fun initTiles(decoderFactory: DecoderFactory<out ImageRegionDecoder>, source: Uri) {
 		coroutineScope.launch {
+			// Kept local until the init is done: a field written from the background thread could be
+			// replaced by (or recycled with) a cancelled init of the previous image on a fast page change,
+			// leaving this view with the wrong image's decoder.
+			var created: ImageRegionDecoder? = null
 			try {
-				val exifOrientation = async {
-					runInterruptible(backgroundDispatcher) {
-						getExifOrientation(context, source)
+				val exifOrientation = if (this@SubsamplingScaleImageView.orientation == ORIENTATION_USE_EXIF) {
+					async {
+						runInterruptible(backgroundDispatcher) {
+							getExifOrientation(context, source)
+						}
 					}
+				} else {
+					null
 				}
-				val (w, h) = runInterruptible(backgroundDispatcher) {
-					decoder = decoderFactory.make()
-					val dimensions = checkNotNull(decoder).init(context, source)
+				val (newDecoder, size) = runInterruptible(backgroundDispatcher) {
+					val made = decoderFactory.make()
+					created = made
+					val dimensions = made.init(context, source)
 					var sWidth = dimensions.x
 					var sHeight = dimensions.y
 					sRegion?.also {
@@ -1300,81 +1879,111 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 						sWidth = it.width()
 						sHeight = it.height()
 					}
-					sWidth to sHeight
+					made to (sWidth to sHeight)
 				}
-				onTilesInited(checkNotNull(decoder), w, h, exifOrientation.await())
+				val orientation = exifOrientation?.await() ?: ORIENTATION_0
+				created = null // handed over to the view
+				onTilesInited(newDecoder, size.first, size.second, orientation)
 			} catch (e: CancellationException) {
+				discardDecoder(created)
 				throw e
 			} catch (error: Throwable) {
+				discardDecoder(created)
 				onImageEventListeners.onImageLoadError(error)
+			}
+		}
+	}
+
+	/** Releases a decoder that was never handed to the view, off the main thread. */
+	private fun discardDecoder(unused: ImageRegionDecoder?) {
+		if (unused == null) return
+		TileDecodeDispatcher.cleanup.execute {
+			try {
+				unused.recycle()
+			} catch (_: Exception) {
+				// nothing left to release
 			}
 		}
 	}
 
 	private fun loadTile(decoder: ImageRegionDecoder, tile: Tile) {
 		tile.isLoading = true
-		// Capture generation and downSampling at launch. If either changes while this
-		// coroutine is running (because the user leaves the page or changes zoom level),
-		// the decoded bitmap is stale and must be discarded rather than stored.
+		// Capture generation, downSampling and the tile epoch at launch. If the generation or
+		// downSampling changes while this coroutine runs, the bitmap is stale and is discarded; if the
+		// tile was evicted (epoch bumped by Tile.recycle) it is discarded without touching the tile's
+		// flags, which already belong to a newer load.
 		val capturedGeneration = tileGeneration.get()
 		val capturedDownSampling = downSampling
+		val capturedEpoch = tile.epoch
 		coroutineScope.launch {
+			// Written by the decode thread. If this coroutine is cancelled while a decode is running (a page
+			// recycled mid-decode) the decode still completes and its result would otherwise be dropped
+			// without being recycled, i.e. held in native memory until a GC happens to run.
+			var produced: Bitmap? = null
 			try {
-				val decodedBitmap: Bitmap? = if (decoder.isReady && tile.isVisible) {
+				if (decoder.isReady) {
 					runInterruptible(backgroundDispatcher) {
+						if (tile.epoch != capturedEpoch) return@runInterruptible
 						decoderLock.readLock().lock()
 						try {
-							if (decoder.isReady) {
-								// Compute the file-coordinate rect for this tile, accounting
-								// for image rotation. Capture downSampling from the closure —
-								// reading it at decode time would race with applyDownSampling().
+							if (decoder.isReady && tile.epoch == capturedEpoch) {
+								// File-coordinate rect for this tile, accounting for image rotation. downSampling is captured
+								// in the closure: reading it at decode time would race with applyDownSampling().
 								fileSRect(tile.sRect, tile.fileSRect)
 								sRegion?.let { tile.fileSRect.offset(it.left, it.top) }
-								decoder.decodeRegion(tile.fileSRect, tile.sampleSize * capturedDownSampling)
-							} else {
-								tile.isLoading = false
-								null
+								produced = decoder.decodeRegion(tile.fileSRect, tile.sampleSize * capturedDownSampling).also {
+									// Upload the texture now, on this thread, for tiles that are on screen, instead of on the
+									// render thread during the first frame that draws them (a visible hitch).
+									if (tile.isVisible) it.prepareToDraw()
+								}
 							}
 						} finally {
 							decoderLock.readLock().unlock()
 						}
 					}
-				} else {
-					tile.isLoading = false
-					null
 				}
+				val decodedBitmap: Bitmap? = produced
+				produced = null
 
-				// Back on the main thread: check whether the generation is still current.
+				if (tile.epoch != capturedEpoch) {
+					decodedBitmap?.recycle()
+					return@launch
+				}
 				if (tileGeneration.get() == capturedGeneration) {
-					// Generation matches — store the bitmap and trigger a redraw.
 					// Capture the old bitmap BEFORE overwriting, then recycle it AFTER
-					// onTileLoaded() so the main thread's current draw frame can finish
-					// safely. tile.bitmap is @Volatile so the assignment is immediately
-					// visible to the main thread.
+					// onTileLoaded() so the current draw frame can finish safely.
 					val oldBitmap = tile.bitmap
-					tile.bitmap = decodedBitmap   // visible to onDraw via @Volatile
+					tile.bitmap = decodedBitmap
+					if (decodedBitmap != null) {
+						val px = decodedBitmap.width.toLong() * decodedBitmap.height
+						if (px > 0) observedBytesPerPixel = (decodedBitmap.byteCount / px).toInt()
+					}
 					tile.isValid = true
 					tile.isLoading = false
+					tile.failCount = 0
 					onTileLoaded()
-					// Recycle old bitmap after the new one is live on the main thread.
 					oldBitmap?.recycle()
+					TileMemory.enforce(tileBudgetBytes)
 				} else {
-					// Generation changed while we were decoding: the bitmap is stale
-					// (decoded at the wrong downSampling level). Discard it.
+					// Decoded at a stale downSampling level: discard, requeue on the next refresh and
+					// redraw so the view re-evaluates its tile state instead of staying black.
 					decodedBitmap?.recycle()
 					tile.isLoading = false
-					// Mark as invalid so refreshRequiredTiles() requeues it at the correct
-					// resolution on the next frame. Also trigger a redraw so the view
-					// re-evaluates its tile state — without this, the view can stay black
-					// if no other event fires another invalidate().
 					tile.isValid = false
 					invalidate()
 				}
 			} catch (e: CancellationException) {
-				tile.isLoading = false
+				produced?.recycle()
+				if (tile.epoch == capturedEpoch) tile.isLoading = false
 				throw e
 			} catch (error: Throwable) {
-				tile.isLoading = false
+				produced?.recycle()
+				if (tile.epoch == capturedEpoch) {
+					tile.isLoading = false
+					tile.failCount++
+					tile.failedAt = SystemClock.uptimeMillis()
+				}
+				SsivLog.w(TAG, "tile load failed: ${tile.sRect}", error)
 				onImageEventListeners.onTileLoadError(error)
 			}
 		}
@@ -1442,7 +2051,9 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 	private fun fileSRect(sRect: Rect, target: Rect) {
 		when (getRequiredRotation()) {
 			ORIENTATION_0 -> target.set(sRect)
+
 			ORIENTATION_90 -> target[sRect.top, sHeight - sRect.right, sRect.bottom] = sHeight - sRect.left
+
 			ORIENTATION_180 -> target[sWidth - sRect.right, sHeight - sRect.bottom, sWidth - sRect.left] =
 				sHeight - sRect.top
 
@@ -1485,7 +2096,12 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		val ready = width > 0 && height > 0 && sWidth > 0 && sHeight > 0 && (bitmap != null || isBaseLayerReady())
 		if (!isReadySent && ready) {
 			preDraw()
+			// The first scale exists only now (preDraw fits the image to the view). The refresh made when
+			// the base layer was set up ran with scale 0, so it asked for no detail tiles and nothing else
+			// would until the next touch or redraw: the page stayed as blurry as its base layer.
+			refreshRequiredTiles(load = true)
 			isReadySent = true
+			SsivLog.d(TAG) { "ready ${sWidth}x$sHeight scale=$scale" }
 			onReady()
 			onImageEventListeners.onReady()
 		}
@@ -1497,6 +2113,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		if (!imageLoadedSent && imageLoaded) {
 			preDraw()
 			imageLoadedSent = true
+			SsivLog.d(TAG) { "image loaded ${sWidth}x$sHeight" }
 			onImageLoaded()
 			onImageEventListeners.onImageLoaded()
 		}
@@ -1578,11 +2195,17 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 
 	@JvmSynthetic
 	internal fun limitedScale(targetScale: Float): Float {
-		return minOf(maxScale, maxOf(minScale(), targetScale))
+		// The fit scale wins when a stale maximum (left by the previous page of a reused view) is below it:
+		// the page must never be drawn smaller than its fit, with bars all around.
+		val min = minScale()
+		// Before the image size is known the fit is Infinity or NaN: the maximum alone limits then, as before.
+		if (!min.isFinite()) return minOf(maxScale, maxOf(min, targetScale))
+		return maxOf(min, minOf(maxScale, targetScale))
 	}
 
 	@JvmSynthetic
 	internal fun doubleTapZoom(sCenter: PointF, vFocus: PointF) {
+		if (!isDoubleTapZoomEnabled) return
 		if (!isPanEnabled) {
 			sRequestedCenter?.let {
 				sCenter.x = it.x
@@ -1592,9 +2215,26 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 				sCenter.y = sHeight() / 2f
 			}
 		}
-		val doubleTapZoomScale = doubleTapZoomScale.coerceAtMost(maxScale)
-		val zoomIn = scale <= doubleTapZoomScale * 0.9 || scale == _minScale
-		val targetScale = if (zoomIn) doubleTapZoomScale else minScale()
+		val stages = doubleTapZoomStages
+		val zoomIn: Boolean
+		val targetScale: Float
+		if (stages != null && stages.isNotEmpty()) {
+			// Next stage above the current scale; none left means back to the minimum.
+			var next = 0f
+			for (stage in stages) {
+				val level = stage.coerceIn(minScale(), maxScale)
+				if (level > scale * STAGE_MARGIN) {
+					next = level
+					break
+				}
+			}
+			zoomIn = next > 0f
+			targetScale = if (zoomIn) next else minScale()
+		} else {
+			val doubleTapZoomScale = doubleTapZoomScale.coerceAtMost(maxScale)
+			zoomIn = scale <= doubleTapZoomScale * 0.9 || scale == _minScale
+			targetScale = if (zoomIn) doubleTapZoomScale else minScale()
+		}
 		when {
 			doubleTapZoomStyle == ZOOM_FOCUS_CENTER_IMMEDIATE -> {
 				setScaleAndCenter(targetScale, sCenter)
@@ -1628,15 +2268,14 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 	}
 
 	@JvmSynthetic
-	internal fun limitedSCenter(sCenterX: Float, sCenterY: Float, scale: Float, sTarget: PointF) =
-		sTarget.also { target ->
-			val vTranslate: PointF = vTranslateForSCenter(sCenterX, sCenterY, scale)
-			val vxCenter = paddingLeft + (width - paddingRight - paddingLeft) / 2
-			val vyCenter = paddingTop + (height - paddingBottom - paddingTop) / 2
-			val sx = (vxCenter - vTranslate.x) / scale
-			val sy = (vyCenter - vTranslate.y) / scale
-			target.set(sx, sy)
-		}
+	internal fun limitedSCenter(sCenterX: Float, sCenterY: Float, scale: Float, sTarget: PointF) = sTarget.also { target ->
+		val vTranslate: PointF = vTranslateForSCenter(sCenterX, sCenterY, scale)
+		val vxCenter = paddingLeft + (width - paddingRight - paddingLeft) / 2
+		val vyCenter = paddingTop + (height - paddingBottom - paddingTop) / 2
+		val sx = (vxCenter - vTranslate.x) / scale
+		val sy = (vyCenter - vTranslate.y) / scale
+		target.set(sx, sy)
+	}
 
 	@JvmSynthetic
 	internal fun fitToBounds(center: Boolean) {
@@ -1692,7 +2331,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 			vTranslateBefore = PointF(0f, 0f)
 		}
 		vTranslateBefore!!.set(vTranslate!!)
-		var scaleElapsed = System.currentTimeMillis() - animation.time
+		var scaleElapsed = SystemClock.uptimeMillis() - animation.time
 		val finished = scaleElapsed > animation.duration
 		scaleElapsed = min(scaleElapsed, animation.duration)
 		scale = animation.interpolate(
@@ -1723,7 +2362,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 			try {
 				animation.listener?.onComplete()
 			} catch (e: Exception) {
-				Log.w(TAG, "Error thrown by animation listener", e)
+				SsivLog.w(TAG, "Error thrown by animation listener", e)
 			}
 			anim = null
 		}
@@ -1734,7 +2373,9 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		return if (vTranslate != null && sWidth > 0 && sHeight > 0) {
 			val center = getCenter() ?: return null
 			ImageViewState(scale, center.x, center.y, orientation)
-		} else null
+		} else {
+			null
+		}
 	}
 
 	public fun setScaleAndCenter(scale: Float, sCenter: PointF) {
@@ -1745,12 +2386,10 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		invalidate()
 	}
 
-	public fun animateScaleAndCenter(scale: Float, sCenter: PointF): AnimationBuilder? {
-		return if (isReady) {
-			AnimationBuilder(this, scale, sCenter)
-		} else {
-			null
-		}
+	public fun animateScaleAndCenter(scale: Float, sCenter: PointF): AnimationBuilder? = if (isReady) {
+		AnimationBuilder(this, scale, sCenter)
+	} else {
+		null
 	}
 
 	public fun resetScaleAndCenter() {
@@ -1775,7 +2414,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 				isFilterBitmap = true
 				// isDither: Android's ordered (Bayer 4×4) dithering. In HWUI (hardware
 				// rendering) this flag is ignored on API 26+. In software rendering it reduces
-				// colour banding when the tile bitmap is RGB_565 or the target surface is lower
+				// color banding when the tile bitmap is RGB_565 or the target surface is lower
 				// than 8-bit per channel. Keeping it true covers the software fallback path.
 				isDither = true
 				isAntiAlias = true // No effect on drawBitmap, but kept for subclass paint reuse.
@@ -1803,50 +2442,62 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		return when (keyCode) {
 			KeyEvent.KEYCODE_ZOOM_IN,
 			KeyEvent.KEYCODE_NUMPAD_ADD,
-			KeyEvent.KEYCODE_PLUS -> isZoomEnabled && scaleBy(1.4f)
+			KeyEvent.KEYCODE_PLUS,
+			-> isZoomEnabled && scaleBy(1.4f)
 
 			KeyEvent.KEYCODE_ZOOM_OUT,
 			KeyEvent.KEYCODE_NUMPAD_SUBTRACT,
-			KeyEvent.KEYCODE_MINUS -> isZoomEnabled && scaleBy(0.6f)
+			KeyEvent.KEYCODE_MINUS,
+			-> isZoomEnabled && scaleBy(0.6f)
 
 			KeyEvent.KEYCODE_DPAD_UP -> isPanEnabled && isScaled() && panBy(0f, -pan)
+
 			KeyEvent.KEYCODE_DPAD_UP_RIGHT -> isPanEnabled && isScaled() && panBy(pan, -pan)
+
 			KeyEvent.KEYCODE_DPAD_RIGHT -> isPanEnabled && isScaled() && panBy(pan, 0f)
+
 			KeyEvent.KEYCODE_DPAD_DOWN_RIGHT -> isPanEnabled && isScaled() && panBy(pan, pan)
+
 			KeyEvent.KEYCODE_DPAD_DOWN -> isPanEnabled && isScaled() && panBy(0f, pan)
+
 			KeyEvent.KEYCODE_DPAD_DOWN_LEFT -> isPanEnabled && isScaled() && panBy(-pan, pan)
+
 			KeyEvent.KEYCODE_DPAD_LEFT -> isPanEnabled && isScaled() && panBy(-pan, 0f)
+
 			KeyEvent.KEYCODE_DPAD_UP_LEFT -> isPanEnabled && isScaled() && panBy(-pan, -pan)
+
 			KeyEvent.KEYCODE_ESCAPE,
-			KeyEvent.KEYCODE_DPAD_CENTER -> isZoomEnabled && isScaled() && scaleBy(0f)
+			KeyEvent.KEYCODE_DPAD_CENTER,
+			-> isZoomEnabled && isScaled() && scaleBy(0f)
 
 			else -> false
 		} || super.onKeyDown(keyCode, event)
 	}
 
-	override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-		return when (keyCode) {
-			KeyEvent.KEYCODE_ZOOM_OUT,
-			KeyEvent.KEYCODE_ZOOM_IN,
-			KeyEvent.KEYCODE_NUMPAD_ADD,
-			KeyEvent.KEYCODE_PLUS,
-			KeyEvent.KEYCODE_NUMPAD_SUBTRACT,
-			KeyEvent.KEYCODE_MINUS -> isZoomEnabled
+	override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean = when (keyCode) {
+		KeyEvent.KEYCODE_ZOOM_OUT,
+		KeyEvent.KEYCODE_ZOOM_IN,
+		KeyEvent.KEYCODE_NUMPAD_ADD,
+		KeyEvent.KEYCODE_PLUS,
+		KeyEvent.KEYCODE_NUMPAD_SUBTRACT,
+		KeyEvent.KEYCODE_MINUS,
+		-> isZoomEnabled
 
-			KeyEvent.KEYCODE_DPAD_UP,
-			KeyEvent.KEYCODE_DPAD_UP_RIGHT,
-			KeyEvent.KEYCODE_DPAD_RIGHT,
-			KeyEvent.KEYCODE_DPAD_DOWN_RIGHT,
-			KeyEvent.KEYCODE_DPAD_DOWN,
-			KeyEvent.KEYCODE_DPAD_DOWN_LEFT,
-			KeyEvent.KEYCODE_DPAD_LEFT,
-			KeyEvent.KEYCODE_DPAD_UP_LEFT -> isPanEnabled && isScaled()
+		KeyEvent.KEYCODE_DPAD_UP,
+		KeyEvent.KEYCODE_DPAD_UP_RIGHT,
+		KeyEvent.KEYCODE_DPAD_RIGHT,
+		KeyEvent.KEYCODE_DPAD_DOWN_RIGHT,
+		KeyEvent.KEYCODE_DPAD_DOWN,
+		KeyEvent.KEYCODE_DPAD_DOWN_LEFT,
+		KeyEvent.KEYCODE_DPAD_LEFT,
+		KeyEvent.KEYCODE_DPAD_UP_LEFT,
+		-> isPanEnabled && isScaled()
 
-			KeyEvent.KEYCODE_ESCAPE,
-			KeyEvent.KEYCODE_DPAD_CENTER -> isZoomEnabled && isScaled()
+		KeyEvent.KEYCODE_ESCAPE,
+		KeyEvent.KEYCODE_DPAD_CENTER,
+		-> isZoomEnabled && isScaled()
 
-			else -> super.onKeyDown(keyCode, event)
-		}
+		else -> super.onKeyUp(keyCode, event)
 	}
 
 	override fun onGenericMotionEvent(event: MotionEvent): Boolean {
@@ -1857,10 +2508,12 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 					if (!isZoomEnabled) {
 						return super.onGenericMotionEvent(event)
 					}
-					val center = PointF(event.x, event.y)
-					val d = event.getAxisValue(MotionEvent.AXIS_VSCROLL) *
-						ViewConfigurationCompat.getScaledVerticalScrollFactor(viewConfig, context)
-					(animateScaleAndCenter(scale + d, center) ?: return false)
+					val notches = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+					if (notches == 0f) return super.onGenericMotionEvent(event)
+					// animateScaleAndCenter wants SOURCE coordinates; one wheel notch is a 10 % step (the old additive
+					// step of ~50 hit the min/max scale on the first notch).
+					val center = viewToSourceCoord(event.x, event.y) ?: return false
+					(animateScaleAndCenter(scale * 1.1f.pow(notches), center) ?: return false)
 						.withInterpolator(DecelerateInterpolator())
 						.withDuration(resources.getInteger(android.R.integer.config_shortAnimTime).toLong())
 						.start()
@@ -1881,9 +2534,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		return super.onGenericMotionEvent(event)
 	}
 
-	private fun px(px: Int): Int {
-		return (density * px).toInt()
-	}
+	private fun px(px: Int): Int = (density * px).toInt()
 
 	private fun isScaled() = scale > minScale
 
@@ -1900,7 +2551,40 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 	public companion object {
 
 		public const val TILE_SIZE_AUTO: Int = Integer.MAX_VALUE
+
+		/** Default for [maxTilePixels]: 3 MP, i.e. 12 MB per ARGB_8888 tile. */
+		internal const val DEFAULT_MAX_TILE_PIXELS = 3_145_728
+
+		/** A stage counts as reached once the scale is within this factor of it. */
+		private const val STAGE_MARGIN = 1.03f
+
+		private const val BYTES_PER_PIXEL = 4L
+
+		/**
+		 * Upper bound, in bytes, for the decoded tile bitmaps of ALL views together that are not on screen
+		 * (prefetch and keep zones). Tiles on screen and base layers are exempt. Unlimited by default.
+		 */
+		@Volatile
+		@JvmStatic
+		public var tileBudgetBytes: Long = Long.MAX_VALUE
+
+		/** Default for [baseLayerMaxPixels]. */
+		internal const val DEFAULT_BASE_LAYER_MAX_PIXELS = 4_000_000
+
+		/** Largest sample size ever chosen; keeps the tile-grid loops bounded. */
+		internal const val MAX_SAMPLE_SIZE = 64
+
+		/** Tiles are never split below this many decoded pixels per side by [maxTilePixels]. */
+		private const val MIN_TILE_SIDE = 128
+		private const val TILE_ALIGNMENT = 16
 		internal const val TAG = "SSIV"
+
+		// A custom scaler is only used when every source pixel covers clearly more than one
+		// destination pixel; at ~1:1 a bicubic kernel is either a no-op (Catmull-Rom) or a needless blur.
+		private const val MIN_SCALER_MAGNIFICATION = 1.001f
+
+		/** Mirror of [MIN_SCALER_MAGNIFICATION] for the downscaler: below this on both axes. */
+		private const val MAX_DOWNSCALER_SCALE = 0.999f
 
 		public const val ORIENTATION_USE_EXIF: Int = -1
 		public const val ORIENTATION_0: Int = 0
