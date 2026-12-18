@@ -84,7 +84,7 @@ jobs:
           before = os.environ.get("BEFORE", "")
           if before and not re.fullmatch(r"0+", before):
               names = subprocess.run(
-                  ["git", "diff", "--no-renames", "--name-only", "-z", "--diff-filter=AM", before, "HEAD", "--"],
+                  ["git", "diff", "--no-renames", "--name-only", "-z", "--diff-filter=AMT", before, "HEAD", "--"],
                   capture_output=True, check=True,
               ).stdout.decode("utf-8", "surrogateescape").split("\0")
           else:
@@ -119,7 +119,7 @@ jobs:
               if bad:
                   die(f"{zname}: CRC error in '{bad}'")
 
-              entries = []
+              entries, seen = [], set()
               total = 0
               for info in z.infolist():
                   name = info.filename
@@ -145,6 +145,9 @@ jobs:
                       die(f"{zname}: symlink entry {name!r} not allowed")
                   if info.is_dir():
                       continue
+                  if p in seen:
+                      die(f"{zname}: duplicate file path after normalization {p!r}")
+                  seen.add(p)
                   total += info.file_size
                   entries.append((info, p, parts, bool(mode & 0o111)))
 
