@@ -1320,18 +1320,16 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 			var sTileHeight = sHeight() / yTiles
 			var subTileWidth = sTileWidth / sampleSize
 			var subTileHeight = sTileHeight / sampleSize
-			// A limit no tile size can satisfy must end the search, not spin forever
-			while ((subTileWidth + xTiles + 1 > maxTileDimensions.x ||
-					subTileWidth > width * 1.25 && sampleSize < fullImageSampleSize) &&
-				subTileWidth > MIN_TILE_SIDE
+			// More tiles stop helping once xTiles + 1 reaches the limit, so an impossible limit ends the search
+			while ((subTileWidth + xTiles + 1 > maxTileDimensions.x && xTiles + 1 < maxTileDimensions.x) ||
+				(subTileWidth > width * 1.25 && sampleSize < fullImageSampleSize && subTileWidth > MIN_TILE_SIDE)
 			) {
 				xTiles += 1
 				sTileWidth = sWidth() / xTiles
 				subTileWidth = sTileWidth / sampleSize
 			}
-			while ((subTileHeight + yTiles + 1 > maxTileDimensions.y ||
-					subTileHeight > height * 1.25 && sampleSize < fullImageSampleSize) &&
-				subTileHeight > MIN_TILE_SIDE
+			while ((subTileHeight + yTiles + 1 > maxTileDimensions.y && yTiles + 1 < maxTileDimensions.y) ||
+				(subTileHeight > height * 1.25 && sampleSize < fullImageSampleSize && subTileHeight > MIN_TILE_SIDE)
 			) {
 				yTiles += 1
 				sTileHeight = sHeight() / yTiles

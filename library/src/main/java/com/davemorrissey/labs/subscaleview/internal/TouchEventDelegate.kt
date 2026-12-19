@@ -290,7 +290,7 @@ internal class TouchEventDelegate(
 							)
 							view.vTranslateStart!![vTranslate.x] = vTranslate.y
 							// Two pointers on the same spot would leave a zero span and turn the next pinch step into 0/0
-							view.vDistStart = view.vDistStart.coerceAtLeast(1f)
+							view.vDistStart = view.vDistStart.coerceAtLeast(0.001f)
 							val centerX = (event.getX(first) + event.getX(second)) / 2
 							val centerY = (event.getY(first) + event.getY(second)) / 2
 							view.vCenterStart!![centerX] = centerY
