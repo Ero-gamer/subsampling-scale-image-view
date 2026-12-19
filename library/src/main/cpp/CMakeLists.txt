@@ -18,7 +18,7 @@ set(LJPEG_LIB         "${LJPEG_INSTALL_DIR}/lib/libturbojpeg.a")
 
 ExternalProject_Add(libjpeg_turbo_ext
     PREFIX      "${LJPEG_PREFIX}"
-    URL         https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2/libjpeg-turbo-3.2.1.tar.gz
+    URL         https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2/libjpeg-turbo-3.2.2.tar.gz
     URL_HASH    SHA256=6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a
 
     CMAKE_ARGS
