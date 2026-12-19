@@ -3,6 +3,7 @@
 #include <turbojpeg.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <new>
 
@@ -52,6 +53,9 @@ inline bool is_fatal(tjhandle tj) { return tj3GetErrorCode(tj) != TJERR_WARNING;
 
 bool parse_header(JpegSource *src) {
     if (src->size < 4 || src->data[0] != 0xFF || src->data[1] != 0xD8 || src->data[2] != 0xFF) return false;
+    // A fresh instance per source: a tables-only stream succeeds without updating the parameters, which would
+    // otherwise keep the dimensions of the image this thread parsed before.
+    tls_handle.reset();
     tjhandle tj = tls_handle.get();
     if (!tj) return false;
     if (tj3DecompressHeader(tj, src->data, src->size) != 0 && is_fatal(tj)) {
@@ -116,6 +120,8 @@ JpegSource *jpeg_open_fd(int fd, int64_t offset, int64_t length) {
     if (fd < 0 || offset < 0 || length < 4) return nullptr;
     const long page = sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096;
     const int64_t delta = offset % page;
+    // A range a 32-bit size_t cannot hold would be mapped short and read past the mapping.
+    if ((uint64_t)(length + delta) > (uint64_t)SIZE_MAX) return nullptr;
     const size_t map_len = (size_t)(length + delta);
     void *base = mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fd, (off_t)(offset - delta));
     if (base == MAP_FAILED) return nullptr;
@@ -187,6 +193,9 @@ bool jpeg_plan(const JpegSource *src, int sample_size, int left, int top, int ri
     int ih = (int)std::ceil((bottom - top) * scale);
     if (ix < 0) ix = 0;
     if (iy < 0) iy = 0;
+    // Keep the origin inside the decoded buffer: a 1-pixel tile at the MCU edge can round up to out_w.
+    if (ix > plan->out_w - 1) ix = plan->out_w - 1;
+    if (iy > plan->out_h - 1) iy = plan->out_h - 1;
     if (ix + iw > plan->out_w) iw = plan->out_w - ix;
     if (iy + ih > plan->out_h) ih = plan->out_h - iy;
     if (iw < 1) iw = 1;

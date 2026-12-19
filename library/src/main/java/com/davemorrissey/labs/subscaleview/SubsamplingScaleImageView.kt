@@ -1320,15 +1320,18 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 			var sTileHeight = sHeight() / yTiles
 			var subTileWidth = sTileWidth / sampleSize
 			var subTileHeight = sTileHeight / sampleSize
-			while (subTileWidth + xTiles + 1 > maxTileDimensions.x ||
-				subTileWidth > width * 1.25 && sampleSize < fullImageSampleSize
+			// A limit no tile size can satisfy must end the search, not spin forever
+			while ((subTileWidth + xTiles + 1 > maxTileDimensions.x ||
+					subTileWidth > width * 1.25 && sampleSize < fullImageSampleSize) &&
+				subTileWidth > MIN_TILE_SIDE
 			) {
 				xTiles += 1
 				sTileWidth = sWidth() / xTiles
 				subTileWidth = sTileWidth / sampleSize
 			}
-			while (subTileHeight + yTiles + 1 > maxTileDimensions.y ||
-				subTileHeight > height * 1.25 && sampleSize < fullImageSampleSize
+			while ((subTileHeight + yTiles + 1 > maxTileDimensions.y ||
+					subTileHeight > height * 1.25 && sampleSize < fullImageSampleSize) &&
+				subTileHeight > MIN_TILE_SIDE
 			) {
 				yTiles += 1
 				sTileHeight = sHeight() / yTiles
@@ -2221,8 +2224,11 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		if (stages != null && stages.isNotEmpty()) {
 			// Next stage above the current scale; none left means back to the minimum.
 			var next = 0f
+			// When the fit scale is above maxScale the fit scale wins, so the range is never empty
+			val lowest = minScale()
+			val highest = maxOf(maxScale, lowest)
 			for (stage in stages) {
-				val level = stage.coerceIn(minScale(), maxScale)
+				val level = stage.coerceIn(lowest, highest)
 				if (level > scale * STAGE_MARGIN) {
 					next = level
 					break

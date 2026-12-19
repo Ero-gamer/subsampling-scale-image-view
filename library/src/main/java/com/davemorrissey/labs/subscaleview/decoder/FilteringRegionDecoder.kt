@@ -33,7 +33,7 @@ import com.davemorrissey.labs.subscaleview.ImageSource
         "com.davemorrissey.labs.subscaleview.decoder.GpuFilteringDecoder",
     ),
 )
-public class FilteringRegionDecoder(
+public class FilteringRegionDecoder @JvmOverloads constructor(
     private val inner: ImageRegionDecoder,
     // Parameters kept for binary API compatibility — all ignored.
     @Suppress("UNUSED_PARAMETER") sharpening: Float = 0f,
@@ -51,7 +51,7 @@ public class FilteringRegionDecoder(
     override val isRegionDecodeCheap: Boolean get() = inner.isRegionDecodeCheap
     override fun recycle() = inner.recycle()
 
-    public class Factory(
+    public class Factory @JvmOverloads constructor(
         private val innerFactory: DecoderFactory<out ImageRegionDecoder>,
         val sharpening: Float = 0f,
         val vibrance: Float   = 0f,

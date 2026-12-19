@@ -50,7 +50,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, posixpath, re, stat, subprocess, sys, zipfile
+          import hashlib, json, os, posixpath, re, stat, subprocess, sys, tempfile, zipfile
 
           TEMP = os.environ.get("RUNNER_TEMP", "/tmp")
           SUMMARY = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -115,10 +115,6 @@ jobs:
                   z = zipfile.ZipFile(zname)
               except Exception as e:
                   die(f"{zname}: not a readable zip ({e})")
-              bad = z.testzip()
-              if bad:
-                  die(f"{zname}: CRC error in '{bad}'")
-
               entries, seen = [], set()
               total = 0
               for info in z.infolist():
@@ -153,6 +149,10 @@ jobs:
 
               if len(entries) > MAX_FILES or total > MAX_BYTES:
                   die(f"{zname}: too large ({len(entries)} files, {total} bytes)")
+              # Decompresses everything, so it runs only after the size limits
+              bad = z.testzip()
+              if bad:
+                  die(f"{zname}: CRC error in '{bad}'")
 
               new = modified = same = 0
               for info, p, parts, is_exec in entries:
@@ -165,9 +165,10 @@ jobs:
                   if os.path.islink(target) or os.path.isdir(target):
                       die(f"{zname}: '{p}' collides with an existing link/folder")
                   os.makedirs(os.path.dirname(target), exist_ok=True)
-                  tmp = target + ".unzip-tmp"
+                  # Exclusive create: a tracked link cannot redirect this write
+                  fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".unzip-tmp-")
                   h = hashlib.sha256()
-                  with z.open(info) as src, open(tmp, "wb") as dst:
+                  with z.open(info) as src, os.fdopen(fd, "wb") as dst:
                       for chunk in iter(lambda: src.read(1 << 20), b""):
                           h.update(chunk)
                           dst.write(chunk)

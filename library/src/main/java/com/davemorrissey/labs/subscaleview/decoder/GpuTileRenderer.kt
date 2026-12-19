@@ -304,7 +304,9 @@ public class GpuTileRenderer(
 		var r = 0
 		if (debandActive()) r += 4
 		if (enableDenoise || enableDarken) r += 1
-		if (enableAdaptiveSharpen) r += 5 else if (enableRcas && rcasIntensity > 0f) r += 1
+		// RCAS runs before Adaptive-Sharpen when both are on, so their reaches add up
+		if (enableAdaptiveSharpen) r += 5
+		if (enableRcas && rcasIntensity > 0f) r += 1
 		if (enableBinarize) r += BINARIZE_RADIUS_PX.toInt()
 		return r.coerceAtLeast(1)
 	}
