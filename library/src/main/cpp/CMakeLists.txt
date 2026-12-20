@@ -7,7 +7,7 @@ include(ExternalProject)
 # library (libjpeg-turbo otherwise falls back without a word). Only arm64-v8a / armeabi-v7a are built.
 set(LJPEG_REQUIRE_SIMD "-DREQUIRE_SIMD=1")
 
-# ── libjpeg-turbo 3.2.1 ────────────────────────────────────────────────────
+# ── libjpeg-turbo 3.2.2 ────────────────────────────────────────────────────
 # FetchContent / add_subdirectory() are explicitly blocked by libjpeg-turbo's
 # own CMakeLists.txt. ExternalProject_Add builds it in a fully isolated
 # sub-build so it never gets included as a subdirectory.
@@ -18,8 +18,8 @@ set(LJPEG_LIB         "${LJPEG_INSTALL_DIR}/lib/libturbojpeg.a")
 
 ExternalProject_Add(libjpeg_turbo_ext
     PREFIX      "${LJPEG_PREFIX}"
-    URL         https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz
-    URL_HASH    SHA256=c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f
+    URL         https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2/libjpeg-turbo-3.2.2.tar.gz
+    URL_HASH    SHA256=6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a
 
     CMAKE_ARGS
         # Android cross-compilation — forward every variable AGP passes to us
