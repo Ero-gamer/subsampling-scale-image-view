@@ -11,12 +11,13 @@ uniform highp sampler2D u_texture;
 uniform highp vec2 u_texelSize;    // (1.0/width, 1.0/height)
 
 // This program runs as two separate passes of the GPU pipeline (see GpuTileRenderer):
-//  - the "pre" pass  : denoise and/or line darken (u_enableVibrance = false)
-//  - the "post" pass : vibrance only (u_enableDenoise = u_enableDarken = false)
+//  - the "pre" pass  : denoise and/or line darken / line thin (u_enableVibrance = false)
+//  - the "post" pass : vibrance only (u_enableDenoise = u_enableDarken = u_enableThin = false)
 // Sharpening lives in its own programs (rcas.frag, adaptive_edge.frag, adaptive_sharpen.frag).
 uniform bool  u_enableDenoise;      // Real bilateral filter (Tomasi & Manduchi 1998), 3x3
 uniform float u_denoiseStrength;    // 0.0..1.0 — drives the range Gaussian's sigma_r
 uniform bool  u_enableDarken;       // Line darken (Anime4K-inspired, not a port)
+uniform bool  u_enableThin;         // Line thin (Anime4K "Thin" idea, single-pass approximation)
 uniform bool  u_enableVibrance;     // Vibrance (SweetFX / CeeJay.dk)
 uniform float u_vibranceIntensity;  // 0.0..1.0 — SweetFX "Vibrance" strength
 
@@ -30,7 +31,7 @@ void main() {
 
     // The 8 neighbours are only needed by denoise / darken. The condition is a uniform, so the
     // branch is coherent across the whole draw call (not texture-dependent).
-    if (u_enableDenoise || u_enableDarken) {
+    if (u_enableDenoise || u_enableDarken || u_enableThin) {
         highp vec2 o = u_texelSize;
         vec3 c1 = texture(u_texture, v_texCoord + vec2(-o.x, -o.y)).rgb;
         vec3 c2 = texture(u_texture, v_texCoord + vec2( 0.0, -o.y)).rgb;
@@ -96,6 +97,26 @@ void main() {
                 float darkenFactor = smoothstep(0.0, 0.6, lumaC);
                 color = mix(color, color * (target / (lumaC + 0.001)),
                             (1.0 - darkenFactor) * 0.35);
+            }
+        }
+
+        // Line thin: the opposite of line darken, after bloc97's Anime4K "Thin" (MIT) which warps the picture
+        // along the luma gradient so dark lines lose width. Anime4K does it in four passes (luma, Sobel, blurred
+        // gradient, warp); this is one pass: the Sobel gradient of the 3x3 luma already read above points from a
+        // dark line towards the lighter paper, so a pixel on the dark side of an edge takes its colour from
+        // 0.6 texel further along that gradient (Anime4K's default strength), which moves the edge into the line.
+        // Pixels on the light side of the edge have a gradient pointing away from the line and read more paper;
+        // flat areas and noise (weak gradient) are left alone.
+        if (u_enableThin) {
+            float gx = (l3 + 2.0 * l6 + l9) - (l1 + 2.0 * l4 + l7);
+            float gy = (l7 + 2.0 * l8 + l9) - (l1 + 2.0 * l2 + l3);
+            float mag = length(vec2(gx, gy));
+            // A full black/white step gives mag = 4; start at about 7% contrast, full effect from about 37%.
+            float edge = smoothstep(0.3, 1.5, mag);
+            if (edge > 0.0) {
+                vec2 dir = vec2(gx, gy) / mag;
+                vec3 warped = texture(u_texture, v_texCoord + dir * o * 0.6).rgb;
+                color = mix(color, warped, edge);
             }
         }
     }

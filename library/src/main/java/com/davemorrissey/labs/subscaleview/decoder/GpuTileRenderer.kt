@@ -112,6 +112,7 @@ public class GpuTileRenderer(
 		val uTexelSize = GLES30.glGetUniformLocation(program, "u_texelSize")
 		val uDenoise = GLES30.glGetUniformLocation(program, "u_enableDenoise")
 		val uDarken = GLES30.glGetUniformLocation(program, "u_enableDarken")
+		val uThin = GLES30.glGetUniformLocation(program, "u_enableThin")
 		val uVibrance = GLES30.glGetUniformLocation(program, "u_enableVibrance")
 		val uDenoiseStrength = GLES30.glGetUniformLocation(program, "u_denoiseStrength")
 		val uVibranceIntensity = GLES30.glGetUniformLocation(program, "u_vibranceIntensity")
@@ -244,6 +245,8 @@ public class GpuTileRenderer(
 
 	@Volatile var enableDarken = false
 
+	@Volatile var enableThin = false
+
 	@Volatile var enableVibrance = false
 
 	/** f3kdb-style deband (see deband.frag's doc comment). Runs FIRST, before every other filter,
@@ -292,19 +295,21 @@ public class GpuTileRenderer(
 	private fun vibranceActive(): Boolean = enableVibrance && vibranceIntensity != 0f
 
 	private fun hasActiveFilter(): Boolean =
-		debandActive() || enableDenoise || enableDarken || vibranceActive() ||
+		debandActive() || enableDenoise || enableDarken || enableThin || vibranceActive() ||
 			(enableRcas && rcasIntensity > 0f) || enableAdaptiveSharpen || enableBinarize
 
 	/**
 	 * Tile-seam apron in decoded pixels: the summed kernel reach of the ENABLED stages (they chain, so each stage
-	 * reads pixels the previous one could only compute with its own apron). Deband <= 4, denoise/darken 1, RCAS 1,
+	 * reads pixels the previous one could only compute with its own apron). Deband <= 4, denoise/darken/thin 1, RCAS 1,
 	 * Adaptive-Sharpen 5 (edge pass 2 + sharpen pass 3), binarize [BINARIZE_RADIUS_PX].
 	 */
 	fun requiredApronPx(): Int {
 		var r = 0
 		if (debandActive()) r += 4
-		if (enableDenoise || enableDarken) r += 1
-		if (enableAdaptiveSharpen) r += 5 else if (enableRcas && rcasIntensity > 0f) r += 1
+		if (enableDenoise || enableDarken || enableThin) r += 1
+		// RCAS runs before Adaptive-Sharpen when both are on, so their reaches add up
+		if (enableAdaptiveSharpen) r += 5
+		if (enableRcas && rcasIntensity > 0f) r += 1
 		if (enableBinarize) r += BINARIZE_RADIUS_PX.toInt()
 		return r.coerceAtLeast(1)
 	}
@@ -974,7 +979,7 @@ public class GpuTileRenderer(
 			// falls back to RCAS, the rest are simply skipped.
 			val doDeband = debandActive() && ensureDeband()
 			val wantVibrance = vibranceActive()
-			val doPre = (enableDenoise || enableDarken) && ensureEnhance()
+			val doPre = (enableDenoise || enableDarken || enableThin) && ensureEnhance()
 			val useAdaptive = enableAdaptiveSharpen && floatTargets && ensureEdge() && ensureSharpen()
 			val rcasAmount = if (enableRcas) rcasIntensity else maxOf(rcasIntensity, adaptiveSharpenIntensity)
 			val useRcas = (enableRcas || (enableAdaptiveSharpen && !useAdaptive)) && rcasAmount * sharpenCap > 0f && ensureRcas()
@@ -1010,7 +1015,7 @@ public class GpuTileRenderer(
 			if (doPre) {
 				val out = nextPing()
 				val fuseHere = fuseVibrance && lastBodyStage == Stage.PRE_ENHANCE
-				drawEnhance(currentTex, out.fbo, w, h, denoise = enableDenoise, darken = enableDarken, vibrance = fuseHere)
+				drawEnhance(currentTex, out.fbo, w, h, denoise = enableDenoise, darken = enableDarken, thin = enableThin, vibrance = fuseHere)
 				currentTex = out.texture
 				currentFbo = out.fbo
 			}
@@ -1043,7 +1048,7 @@ public class GpuTileRenderer(
 			// is false exactly when lastBodyStage is NONE, i.e. no other stage ran to fuse into).
 			if (wantVibrance && !fuseVibrance && ensureEnhance()) {
 				val out = nextPing()
-				drawEnhance(currentTex, out.fbo, w, h, denoise = false, darken = false, vibrance = true)
+				drawEnhance(currentTex, out.fbo, w, h, denoise = false, darken = false, thin = false, vibrance = true)
 				currentTex = out.texture
 				currentFbo = out.fbo
 			}
@@ -1134,6 +1139,7 @@ public class GpuTileRenderer(
 		h: Int,
 		denoise: Boolean,
 		darken: Boolean,
+		thin: Boolean,
 		vibrance: Boolean,
 	) {
 		val u = enhanceU!!
@@ -1142,6 +1148,7 @@ public class GpuTileRenderer(
 		bindQuadInput(inputTex, w, h, u.uTexture, u.uTexelSize)
 		GLES30.glUniform1i(u.uDenoise, if (denoise) 1 else 0)
 		GLES30.glUniform1i(u.uDarken, if (darken) 1 else 0)
+		GLES30.glUniform1i(u.uThin, if (thin) 1 else 0)
 		GLES30.glUniform1i(u.uVibrance, if (vibrance) 1 else 0)
 		GLES30.glUniform1f(u.uDenoiseStrength, denoiseStrength)
 		GLES30.glUniform1f(u.uVibranceIntensity, vibranceIntensity)

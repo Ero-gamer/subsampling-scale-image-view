@@ -53,6 +53,7 @@ import androidx.annotation.WorkerThread
  * - Deband     → f3kdb/flash3kyuu_deband's documented "square" mode (independent implementation)
  * - Denoise    → real bilateral filter (Tomasi & Manduchi 1998), 3x3
  * - Darken     → line darkening (Anime4K-inspired heuristic, not the Anime4K algorithm)
+ * - Thin       → line thinning (single-pass take on Anime4K's Thin)
  * - Vibrance   → real SweetFX/CeeJay.dk Vibrance
  * - RCAS       → real AMD FidelityFX FSR1 RCAS
  * - Adaptive-Sharpen → real bacondither Adaptive-Sharpen (one filter, two shader passes)
@@ -241,6 +242,7 @@ public class GpuFilteringDecoder(
 		enableScreentoneCap: Boolean = true,
 		enableBinarize: Boolean = false,
 		binarizeStrength: Float = 1f,
+		enableThin: Boolean = false,
 		// The renderer is shared across all decoder instances produced by this factory so the
 		// EGL context is created once per SSIV image load, not once per tile decode worker.
 		// Public (not internal): app code in a separate module reads/reuses this renderer
@@ -252,6 +254,7 @@ public class GpuFilteringDecoder(
 			renderer.debandIntensity = debandIntensity
 			renderer.enableDenoise = enableDenoise
 			renderer.enableDarken = enableDarken
+			renderer.enableThin = enableThin
 			renderer.enableVibrance = enableVibrance
 			renderer.denoiseStrength = denoiseStrength
 			renderer.vibranceIntensity = vibranceIntensity
