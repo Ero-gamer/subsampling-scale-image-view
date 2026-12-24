@@ -6,6 +6,7 @@ import android.graphics.Point
 import android.graphics.Rect
 import android.net.Uri
 import androidx.annotation.WorkerThread
+import com.davemorrissey.labs.subscaleview.SsivLog
 
 /**
  * [ImageRegionDecoder] that wraps a base decoder (libjpeg-turbo or Skia) and applies the
