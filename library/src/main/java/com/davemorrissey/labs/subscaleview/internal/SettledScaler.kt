@@ -5,8 +5,10 @@ import android.graphics.Canvas
 import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.Rect
+import android.os.SystemClock
 import android.view.View
 import com.davemorrissey.labs.subscaleview.ImageScaler
+import com.davemorrissey.labs.subscaleview.SsivLog
 
 /**
  * Scaler for Android < 13 (no AGSL): once the view has been still for [SETTLE_DELAY_MS], the
@@ -191,9 +193,13 @@ internal class SettledScaler(
 					else -> 0 // CATMULL_ROM (and DEFAULT, which never reaches here — see the caller)
 				}
 			}
-		when (
-			BicubicRenderer.instance.render(items, sig.visible.left, sig.visible.top, w, h, mode, target)
-		) {
+		val startedAt = SystemClock.uptimeMillis()
+		val result = BicubicRenderer.instance.render(items, sig.visible.left, sig.visible.top, w, h, mode, target)
+		SsivLog.d(TAG) {
+			"settled overlay $result ${w}x$h mode=$mode items=${items.size} scale=${sig.scale} " +
+				"${SystemClock.uptimeMillis() - startedAt} ms"
+		}
+		when (result) {
 			BicubicRenderer.Result.DONE -> {
 				baked.copyFrom(sig)
 				hasBaked = true
@@ -259,3 +265,5 @@ internal class SettledScaler(
 		const val MAX_FAILURES = 3
 	}
 }
+
+private const val TAG = "SettledScaler"

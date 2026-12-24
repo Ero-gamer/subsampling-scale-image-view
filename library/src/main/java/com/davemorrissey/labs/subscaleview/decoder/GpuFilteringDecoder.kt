@@ -161,6 +161,10 @@ public class GpuFilteringDecoder(
 			// side, so this is derived from the padded rect's own decoded size, not by assuming
 			// a fixed ratio.
 			val cropRect = if (padded == sRect) null else cropWithin(tile, padded, sRect)
+			SsivLog.v(TAG) {
+				"GPU region file=$sRect padded=$padded sample=$sampleSize image=${imgW}x$imgH " +
+					"decoded=${tile.width}x${tile.height} crop=$cropRect"
+			}
 			val filtered = renderer.applyFilter(tile, cropRect, sharpenCap, padded.left / maxOf(1, sampleSize), padded.top / maxOf(1, sampleSize))
 			// Renderer returned a new bitmap — recycle the intermediate padded-tile allocation.
 			if (filtered !== tile) tile.recycle()
@@ -216,6 +220,8 @@ public class GpuFilteringDecoder(
 		// denoise/darken 1 + RCAS 1 + adaptive-sharpen 5 + binarize 3 = 14). The apron actually used
 		// is GpuTileRenderer.requiredApronPx(): the sum over the ENABLED stages only.
 		const val APRON_PX = 14
+
+		const val TAG = "GpuFilteringDecoder"
 
 		// Target size (px, shorter side) for the one-shot screentone-periodicity thumbnail —
 		// small enough to be essentially free next to a full-resolution tile decode, large

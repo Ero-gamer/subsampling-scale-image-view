@@ -1,5 +1,6 @@
 package com.davemorrissey.labs.subscaleview.internal
 
+import com.davemorrissey.labs.subscaleview.SsivLog
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import java.lang.ref.WeakReference
 
@@ -62,10 +63,16 @@ internal object TileMemory {
 		candidates.clear()
 		for (ref in views) ref.get()?.collectEvictableTiles(candidates)
 		candidates.sortBy { it.lastUsed }
+		var evicted = 0
+		val before = used
 		for (tile in candidates) {
 			if (used <= budget) break
 			used -= tile.byteCount
 			tile.recycle()
+			evicted++
+		}
+		SsivLog.d("SSIV") {
+			"tile memory over budget: evicted $evicted of ${candidates.size} tiles, $before -> $used of $budget bytes"
 		}
 		candidates.clear()
 	}

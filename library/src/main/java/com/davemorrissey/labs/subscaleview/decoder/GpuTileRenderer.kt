@@ -405,16 +405,52 @@ public class GpuTileRenderer(
 		originX: Int = 0,
 		originY: Int = 0,
 	): Bitmap {
-		if (isReleased) return unfiltered(bitmap, cropRect)
+		if (isReleased) {
+			SsivLog.v(TAG) { "GPU tile ${bitmap.width}x${bitmap.height} not filtered: renderer released" }
+			return unfiltered(bitmap, cropRect)
+		}
 		if (!hasActiveFilter()) return unfiltered(bitmap, cropRect)
-		if (SystemClock.uptimeMillis() < retryAtMs || shouldSkip(bitmap)) return unfiltered(bitmap, cropRect)
+		if (SystemClock.uptimeMillis() < retryAtMs) {
+			SsivLog.d(TAG) { "GPU tile ${bitmap.width}x${bitmap.height} not filtered: cooling down after errors" }
+			return unfiltered(bitmap, cropRect)
+		}
+		if (shouldSkip(bitmap)) {
+			SsivLog.v(TAG) { "GPU tile ${bitmap.width}x${bitmap.height} not filtered: ${skipReason(bitmap)}" }
+			return unfiltered(bitmap, cropRect)
+		}
+		val startedAt = SystemClock.uptimeMillis()
 		val result = lock.withLock {
 			val r = filterLocked(bitmap, cropRect, sharpenCap, originX, originY)
 			applyPendingTrim()
 			r
 		}
 		scheduleGc()
-		return keepSourceConfig(bitmap, result)
+		return keepSourceConfig(bitmap, result).also {
+			SsivLog.v(TAG) {
+				"GPU tile ${bitmap.width}x${bitmap.height} -> ${it.width}x${it.height} crop=$cropRect " +
+					"stages=${activeStages()} origin=$originX,$originY ${SystemClock.uptimeMillis() - startedAt} ms"
+			}
+		}
+	}
+
+	/** Names of the enabled stages, in pipeline order, for the log. */
+	private fun activeStages(): String = buildList {
+		if (debandActive()) add("deband")
+		if (enableDenoise) add("denoise")
+		if (enableDarken) add("darken")
+		if (enableThin) add("thin")
+		if (vibranceActive()) add("vibrance")
+		if (enableRcas && rcasIntensity > 0f) add("rcas")
+		if (enableAdaptiveSharpen) add("adaptiveSharpen")
+		if (enableBinarize) add("binarize")
+	}.joinToString("+")
+
+	/** Why [shouldSkip] said yes, for the log. */
+	private fun skipReason(b: Bitmap): String = when {
+		b.config == Bitmap.Config.HARDWARE -> "hardware bitmap"
+		b.width.toLong() * b.height < MIN_FILTER_PIXELS -> "smaller than $MIN_FILTER_PIXELS px"
+		Build.VERSION.SDK_INT >= 26 && b.colorSpace?.isSrgb == false -> "colour space is not sRGB"
+		else -> "flat black or white"
 	}
 
 	/**

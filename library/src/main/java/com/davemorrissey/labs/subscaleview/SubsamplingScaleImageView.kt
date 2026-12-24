@@ -404,6 +404,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 
 	public var colorFilter: ColorFilter? = null
 		set(value) {
+			if (field !== value) SsivLog.d(TAG) { "colorFilter ${if (value == null) "off" else "set"}" }
 			field = value
 			bitmapPaint?.colorFilter = value
 		}
@@ -417,6 +418,7 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 	public var overlayColor: Int = 0
 		set(value) {
 			if (field == value) return
+			SsivLog.d(TAG) { "overlayColor #${Integer.toHexString(value)}" }
 			field = value
 			invalidate()
 		}
@@ -1122,11 +1124,13 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 	 * not magnified.
 	 */
 	private fun fillSettleSignature(out: SettledScaler.Signature): Boolean {
-		val translate = vTranslate ?: return false
-		if (!isReady || tileBgPaint != null || getRequiredRotation() != ORIENTATION_0) return false
-		if (width <= 0 || height <= 0) return false
+		val translate = vTranslate ?: return settleSkip("no transform yet")
+		if (!isReady || tileBgPaint != null || getRequiredRotation() != ORIENTATION_0) {
+			return settleSkip("not ready, tile background set or rotated")
+		}
+		if (width <= 0 || height <= 0) return settleSkip("view has no size")
 		val visible = settleVisibleRect
-		if (!getLocalVisibleRect(visible) || visible.isEmpty) return false
+		if (!getLocalVisibleRect(visible) || visible.isEmpty) return settleSkip("view not visible")
 		var hash = 1
 		var minMagnification = Float.MAX_VALUE
 		var maxMagnification = 0f
@@ -1135,11 +1139,13 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 			minMagnification = minOf(minMagnification, sx, sy)
 			maxMagnification = maxOf(maxMagnification, sx, sy)
 		}
-		if (!drawn) return false
+		if (!drawn) return settleSkip("tiles missing")
 		// All drawn bitmaps must be in the same regime: magnified (bicubic) or minified (DPID).
 		val magnified = minMagnification > MIN_SCALER_MAGNIFICATION && !(scaler == ImageScaler.DEFAULT || isScalerFailed)
 		val minified = maxMagnification < MAX_DOWNSCALER_SCALE && !(downscaler == ImageDownscaler.DEFAULT || isDownscalerFailed)
-		if (!magnified && !minified) return false
+		if (!magnified && !minified) {
+			return settleSkip("neither magnified nor minified enough for the scaler, or the scaler failed")
+		}
 		out.minify = !magnified
 		out.scaler = if (magnified) scaler else ImageScaler.DEFAULT
 		out.scale = scale
@@ -1149,7 +1155,19 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		out.viewHeight = height
 		out.visible.set(visible)
 		out.contentHash = hash
+		lastSettleSkip = null
 		return true
+	}
+
+	private var lastSettleSkip: String? = null
+
+	/** Logs why no settled overlay is used, once per change of reason, and answers `false`. */
+	private fun settleSkip(reason: String): Boolean {
+		if (reason != lastSettleSkip) {
+			lastSettleSkip = reason
+			SsivLog.v(TAG) { "settled overlay not used: $reason" }
+		}
+		return false
 	}
 
 	/** Lists the currently drawn bitmaps that intersect the visible area. */
@@ -2008,6 +2026,9 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 		this.sWidth = sWidth
 		this.sHeight = sHeight
 		this.sOrientation = sOrientation
+		SsivLog.d(TAG) {
+			"tiles init ${sWidth}x$sHeight region=$sRegion orientation=$sOrientation decoder=${decoder.javaClass.simpleName}"
+		}
 		checkReady()
 		if (!checkImageLoaded() && maxTileWidth > 0 && maxTileWidth != TILE_SIZE_AUTO &&
 			maxTileHeight > 0 && maxTileHeight != TILE_SIZE_AUTO && width > 0 && height > 0
@@ -2102,7 +2123,10 @@ public open class SubsamplingScaleImageView @JvmOverloads constructor(
 			// would until the next touch or redraw: the page stayed as blurry as its base layer.
 			refreshRequiredTiles(load = true)
 			isReadySent = true
-			SsivLog.d(TAG) { "ready ${sWidth}x$sHeight scale=$scale" }
+			SsivLog.d(TAG) {
+				"ready ${sWidth}x$sHeight scale=$scale view=${width}x$height region=$sRegion " +
+					"tiled=${tileMap != null} baseSample=$fullImageSampleSize orientation=$sOrientation"
+			}
 			onReady()
 			onImageEventListeners.onReady()
 		}
